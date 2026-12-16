@@ -1,0 +1,5 @@
+# Only what the BITS VDI image does not already provide.
+# torch, numpy, pandas, scipy, scikit-learn, matplotlib, tqdm and jupyter are pre-installed there.
+transformers>=4.44,<5
+sentence-transformers>=3.0,<6
+requests
