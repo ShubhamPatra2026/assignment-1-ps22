@@ -43,8 +43,9 @@ class Config:
     # Data
     newsqa_json: str = field(default_factory=lambda: _env("NEWSQA_JSON", "combined-newsqa-data-v1.json"))
     artifacts: str = field(default_factory=lambda: _env("ARTIFACTS_DIR", "artifacts"))
-    sample_size: int = field(default_factory=lambda: _env("SAMPLE_SIZE", 100))
-    calib_size: int = field(default_factory=lambda: _env("CALIB_SIZE", 80))
+    sample_size: int = field(default_factory=lambda: _env("SAMPLE_SIZE", 500))          # Pipeline A
+    sample_size_b: int = field(default_factory=lambda: _env("SAMPLE_SIZE_B", 100))      # Pipeline B: part of the same sample
+    calib_size: int = field(default_factory=lambda: _env("CALIB_SIZE", 400))
     unanswerable_ratio: float = 0.25
     seed: int = 42
     # Pipeline A
@@ -60,6 +61,7 @@ class Config:
     chunk_overlap: int = field(default_factory=lambda: _env("CHUNK_OVERLAP", 30))
     retrieve_k: int = field(default_factory=lambda: _env("RETRIEVE_K", 4))
     retrieval_scope: str = field(default_factory=lambda: _env("RETRIEVAL_SCOPE", "article"))
+    check_tau: float = field(default_factory=lambda: _env("CHECK_TAU", -1.0))     # second check; -1 = value for the model, 1 = off
     ollama_host: str = field(default_factory=lambda: _env("OLLAMA_HOST", "http://127.0.0.1:11434"))
     ollama_model: str = field(default_factory=lambda: _env("OLLAMA_MODEL", "llama3.1:8b"))
     ollama_fallback: str = field(default_factory=lambda: _env("OLLAMA_FALLBACK_MODEL", "llama3.2:3b"))
@@ -100,12 +102,20 @@ def best_over_golds(metric: Callable[[str, str], float], pred: str, golds: Itera
     return max((metric(pred, g) for g in golds), default=0.0)
 
 
-def gold_texts(example: Dict[str, Any], consensus_only: bool = False) -> List[str]:
+def gold_spans(example: Dict[str, Any], which: str = "confirmed") -> List[Dict[str, Any]]:
+    """Correct answers of one question.
+    'confirmed' (main results) : at least two people agree on the span (see newsqa_loader.py)
+    'all'                      : plus every span that a single crowdworker marked, including fragments like "He"
+    'consensus'                : only the one agreed span"""
     if example["is_unanswerable"]:
         return []
-    if consensus_only:
-        return [example["consensus_answer"]["text"]]
-    return [a["text"] for a in example["all_valid_answers"]] or [example["consensus_answer"]["text"]]
+    if which == "consensus":
+        return [example["consensus_answer"]]
+    return [a for a in example["all_valid_answers"] if which == "all" or a["confirmed"]]
+
+
+def gold_texts(example: Dict[str, Any], which: str = "confirmed") -> List[str]:
+    return [a["text"] for a in gold_spans(example, which)]
 
 
 def bootstrap_ci(values: Sequence[float], n_boot: int = 2000, seed: int = 42) -> Tuple[float, float, float]:
@@ -180,13 +190,21 @@ def ensure_dataset(cfg: Config, kind: str = "eval") -> Dict[str, Any]:
     if path.exists():
         data = json.loads(path.read_text(encoding="utf-8"))
         m = data["metadata"]
-        if (m.get("requested_sample_size"), m.get("seed"), m.get("unanswerable_ratio")) == (
-                size, cfg.seed, cfg.unanswerable_ratio):
+        if (m.get("format"), m.get("requested_sample_size"), m.get("seed"), m.get("unanswerable_ratio")) == (
+                3, size, cfg.seed, cfg.unanswerable_ratio):
             return data
         print(f"[data] {path} was built with different settings; rebuilding.")
     import platform
     cfg.path("made_on.txt").write_text(platform.system(), encoding="utf-8")     # see setup_artifacts_folder()
     return load_stratified_newsqa(cfg.newsqa_json, str(path), splits, size, cfg.unanswerable_ratio, seed=cfg.seed)
+
+
+def pipeline_b_examples(cfg: Config, data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The part of the evaluation sample that Pipeline B answers (an LLM on a CPU is slow). It is drawn the same
+    way, with the same share of unanswerable questions, so A and B can be compared on identical questions."""
+    n = min(cfg.sample_size_b, len(data["examples"]))
+    n_unans = int(round(n * cfg.unanswerable_ratio))
+    return [e for e in data["examples"] if e["draw_order"] < (n_unans if e["is_unanswerable"] else n - n_unans)]
 
 
 def dataset_id(data: Dict[str, Any]) -> str:
@@ -229,7 +247,7 @@ class OllamaClient:
                            f"Installed: {sorted(installed) or 'none'}")
 
     def chat(self, system: str, user: str, max_tokens: int = 128, schema: Optional[dict] = None,
-             seed: int = 42) -> Dict[str, Any]:
+             seed: int = 42, top_logprobs: int = 0) -> Dict[str, Any]:
         body: Dict[str, Any] = {
             "model": self.model, "stream": False, "keep_alive": "30m",
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -237,6 +255,8 @@ class OllamaClient:
         }
         if schema is not None:
             body["format"] = schema
+        if top_logprobs:
+            body.update(logprobs=True, top_logprobs=top_logprobs)
         error: Optional[Exception] = None
         for attempt in range(3):
             try:
@@ -245,13 +265,26 @@ class OllamaClient:
                 r.raise_for_status()
                 d = r.json()
                 return {"text": d["message"]["content"].strip(), "seconds": round(time.time() - t0, 2),
-                        "prompt_tokens": d.get("prompt_eval_count", 0), "output_tokens": d.get("eval_count", 0)}
+                        "prompt_tokens": d.get("prompt_eval_count", 0), "output_tokens": d.get("eval_count", 0), **({"logprobs": d.get("logprobs")} if top_logprobs else {})}
             except (requests.RequestException, KeyError, ValueError) as e:
                 error = e
                 print(f"[ollama] attempt {attempt + 1}/3 failed: {type(e).__name__}: {e}")
                 time.sleep(2 * (attempt + 1))
         raise ConnectionError(f"Ollama failed three times: {error}. Progress is checkpointed; "
                               "check 'ollama serve' and re-run to resume.")
+
+    def yes_probability(self, system: str, user: str) -> Dict[str, Any]:
+        """Ask a yes/no question and return P(yes) = p("Yes") / (p("Yes") + p("No")) for the first generated word.
+        An Ollama version without log-probabilities gives a plain 1.0 or 0.0 instead."""
+        out = self.chat(system, user, 2, top_logprobs=20)
+        mass = {"yes": 0.0, "no": 0.0}
+        for option in ((out["logprobs"] or [{}])[0].get("top_logprobs") or []):
+            word = option["token"].strip().lower()
+            if word in mass:
+                mass[word] += float(np.exp(option["logprob"]))
+        total = sum(mass.values())
+        p = mass["yes"] / total if total else float(out["text"].lower().startswith("yes"))
+        return {"p_yes": round(p, 6), "has_logprobs": bool(total), "seconds": out["seconds"]}
 
     def chat_json(self, system: str, user: str, schema: dict, max_tokens: int = 512) -> Optional[dict]:
         """Schema-constrained call. Returns None (a *judge failure*, never a score) if no valid JSON results."""
@@ -263,6 +296,28 @@ class OllamaClient:
             except json.JSONDecodeError:
                 pass                                 # usually truncated output: try once more
         return None
+
+
+# %% [common] No-answer detection (score in Pipeline A: logit difference, in Pipeline B: P("not stated"))
+def auc(scores: Sequence[float], positive: Sequence[bool]) -> float:
+    """Chance that a random positive case scores higher than a random negative one. It needs no threshold:
+    0.5 is guessing, 1.0 is perfect separation."""
+    s, y = np.asarray(scores, float), np.asarray(positive, bool)
+    if y.all() or not y.any():
+        return float("nan")
+    diff = s[y][:, None] - s[~y][None, :]
+    return float(((diff > 0) + 0.5 * (diff == 0)).mean())
+
+
+def fit_threshold(scores: Sequence[float], answer_scores: Sequence[float], unans: Sequence[bool]) -> float:
+    """Threshold tau: "no answer" is given when score > tau. It maximises the SQuAD-2.0 objective on calibration
+    data: an unanswerable question scores 1 if flagged; an answerable one scores its token-F1 if not flagged."""
+    d, f, u = np.asarray(scores, float), np.asarray(answer_scores, float), np.asarray(unans, bool)
+    cuts = np.unique(d)
+    grid = np.concatenate([[cuts[0] - 1], (cuts[:-1] + cuts[1:]) / 2, [cuts[-1] + 1]])
+    value = np.array([np.where(d > t, u, np.where(u, 0.0, f)).mean() for t in grid])
+    best = np.flatnonzero(np.isclose(value, value.max()))
+    return float(grid[best[len(best) // 2]])                   # middle of the best ties: least brittle
 
 
 # %% [common] Console and plotting helpers

@@ -11,7 +11,7 @@ Let $Q$ be the questions, $C_q = (c_1, \dots, c_{10})$ the ranked candidates for
 
 $$F_1(c, g) = \frac{2PR}{P+R}, \quad P = \frac{|c \cap g|}{|c|}, \quad R = \frac{|c \cap g|}{|g|}, \qquad \text{correct if } F_1 \ge 0.5 \text{ (main) or } c = g \text{ (exact match)}$$
 
-Annotator spans that match each other under the same rule are merged into one relevant answer.
+Only answers that at least two people agree on count as correct (the consensus, a span confirmed by a validator, or the same span from two crowdworkers). Spans that match each other under the rule above are merged into one relevant answer. The results table also shows the scores when every raw crowd answer counts.
 
 **Recall@K.** QA and information retrieval use two versions. We report the first and store both:
 
@@ -46,8 +46,8 @@ $$\text{ECE} = \sum_b \frac{n_b}{n} \left| \text{accuracy}_b - \text{confidence}
 
 ## Interpretation guide: diminishing returns (Critical Analysis 1)
 
-1. State the cut-off K* and the rule behind it. The code uses two: every later gain is below 0.02, and 95% of Recall@10 is reached. If they differ, say so and give a range.
-2. Turn recall into questions: with 75 answerable questions, 0.0133 is one question. Ignore "gains" of one question.
+1. State the cut-off K* and the rule behind it. The code uses two. Rule 1: after K, the remaining candidates add less than 0.02 recall each on average. Rule 2: 95% of Recall@10 is reached. If they differ, say so and give a range. The bootstrap range shows how much K* depends on the sample.
+2. Turn recall into questions: with 375 answerable questions, 0.0027 is one question. Ignore "gains" of one or two questions.
 3. Explain *why* the curve flattens, using the measured overlap of ranks 2-10 with rank 1 (new boundaries for the same guess) and the number of questions with no correct span at all.
 4. **[WRITE]** Say who pays for a larger K: a person reading the list, or a re-ranker/LLM that has to process it. The useful K differs between them.
 
@@ -56,10 +56,17 @@ $$\text{ECE} = \sum_b \frac{n_b}{n} \left| \text{accuracy}_b - \text{confidence}
 1. First state the limit: if Recall@1 = 0 for a question, its reciprocal rank is at most 0.5. The assignment's "low Recall@1 but high MRR" therefore means a correct span at rank 2 or 3, or a system-level gap between the two averages.
 2. Separate the two causes the code isolates. *Boundary*: the top span overlaps the right one, so the model understood but cut differently. *Distractor*: the top span is elsewhere, usually another entity of the same type.
 3. Compare conf(rank 2) / conf(rank 1) in near misses and in correct cases. A ratio near 1 in near misses means the model is hesitating and its confidence is informative. A low ratio there means overconfident ordering.
-4. **[WRITE]** Pick two real cases from the table, open the article, and explain what misled the model.
+4. Leave out the questions where the final output was "no answer". The code lists them apart, because their mistake is the abstention.
+5. **[WRITE]** Pick two real cases from the table and explain what misled the model. `analysis_a.md` prints the article text around both spans.
 
 <!-- cell:theory_b -->
 ## Metric definitions: Pipeline B
+
+**Second check for unanswerable questions.** Besides writing an answer, the LLM is asked whether the passages state the answer at all. With $p$ the probability of its first word, the system abstains when
+
+$$P(\text{not stated}) = \frac{p(\text{No})}{p(\text{Yes}) + p(\text{No})} > \tau_B$$
+
+$\tau_B$ depends on the model, because each LLM has its own scale. It was fitted on separate train-split questions: the value that flags most unanswerable questions while at most 10% of the answerable ones are refused. The check is a trade-off, not a free gain: it catches more unanswerable questions and refuses some answerable ones.
 
 **Faithfulness.** An LLM judge splits the answer $a$ into atomic claims $S(a)$, then checks each against the retrieved context $X$ only:
 
@@ -120,9 +127,10 @@ With about 25 questions per system, correlations are rough. Report n and p, and 
 
 ## Limits to state in the report
 
-- 100 questions give wide intervals. Quote the confidence intervals, not just the means.
+- Pipeline B is measured on 100 questions, which gives wide intervals. Quote the confidence intervals, not just the means.
+- The "no answer" flag is weak in Pipeline A. `analysis_a.md` gives the numbers and the reason. Larger SQuAD 2.0 models did not fix it in our trial; training on NewsQA itself probably would, but needs a GPU.
 - NewsQA questions were written from headlines and summaries, without seeing the article, so some are vague or depend on the article to make sense.
-- In the default setting retrieval searches only the question's own article, because that is what the "unanswerable" label refers to. The table printed by Developer 3 shows how much harder whole-corpus retrieval is.
+- In the default setting retrieval searches only the question's own article, because that is what the "unanswerable" label refers to. In our trial the top 4 passages held the answer for 87% of questions within the article and 56% across all loaded articles; quote the two numbers printed by your own run.
 - The Pipeline A model was trained on SQuAD 2.0, not NewsQA, so the results are zero-shot transfer.
 
 ## References

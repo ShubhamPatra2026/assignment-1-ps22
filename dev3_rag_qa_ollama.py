@@ -116,7 +116,7 @@ def gold_is_retrieved(ex: Dict[str, Any], hits: List[Dict[str, Any]]) -> Optiona
     if ex["is_unanswerable"]:
         return None
     return any(h["story_id"] == ex["story_id"] and h["start"] <= a["start"] and a["end"] <= h["end"]
-               for h in hits for a in ex["all_valid_answers"])
+               for h in hits for a in gold_spans(ex))
 
 
 def retrieval_report(ex: List[Dict[str, Any]], index: DenseIndex, qvecs: np.ndarray, ks: Sequence[int] = (1, 2, 3, 4, 5, 8)) -> Dict[str, Any]:
@@ -138,11 +138,20 @@ Rules:
 4. Do not repeat the question, explain your reasoning, or mention the passages."""
 
 
-def build_rag_prompt(question: str, hits: List[Dict[str, Any]]) -> str:
+def build_context(hits: List[Dict[str, Any]]) -> str:
     # Passages from one article are put back into reading order, which helps the LLM resolve "he" or "there".
     ordered = sorted(hits, key=lambda h: (h["story_id"], h["start"]))
-    context = "\n\n".join(f"[{i}] {h['text']}" for i, h in enumerate(ordered, 1))
-    return f"Context passages:\n{context}\n\nQuestion: {question}\nAnswer (or Unanswerable):"
+    return "Context passages:\n" + "\n\n".join(f"[{i}] {h['text']}" for i, h in enumerate(ordered, 1))
+
+
+def build_rag_prompt(question: str, hits: List[Dict[str, Any]]) -> str:
+    return f"{build_context(hits)}\n\nQuestion: {question}\nAnswer (or Unanswerable):"
+
+
+def build_check_prompt(question: str, hits: List[Dict[str, Any]]) -> str:
+    """The second check. It starts with the same text as the answer prompt, so Ollama reuses what it has already
+    read and the check costs little. It does not show the answer: an LLM tends to defend what it just wrote."""
+    return f"{build_context(hits)}\n\nQuestion: {question}\nIs the answer to this question stated in the passages? Reply with one word: Yes or No."
 
 
 SOFT_REFUSAL = re.compile(
@@ -162,6 +171,35 @@ def parse_answer(raw: str) -> Dict[str, Any]:
     return {"answer": text, "is_unanswerable_flag": False, "flag_type": None}
 
 
+# %% [dev3] Second check: is the answer stated in the passages at all?
+def generate(cfg: Config, llm: OllamaClient, cache: JsonlCache, question: str, hits: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Two requests per question: the answer, and P("not stated") from the second check."""
+    prompt, check = build_rag_prompt(question, hits), build_check_prompt(question, hits)
+    gen = cache.get_or_compute(fingerprint("B1", llm.model, RAG_SYSTEM, prompt), lambda: llm.chat(RAG_SYSTEM, prompt, max_tokens=96))
+    yes = cache.get_or_compute(fingerprint("C1", llm.model, RAG_SYSTEM, check), lambda: llm.yes_probability(RAG_SYSTEM, check))
+    parsed = parse_answer(gen["text"])
+    return {"raw_response": gen["text"], **parsed, "p_not_stated": 1.0 if parsed["is_unanswerable_flag"] else round(1 - yes["p_yes"], 6),
+            "has_logprobs": yes["has_logprobs"], "seconds": round(gen["seconds"] + yes["seconds"], 2),
+            "prompt_tokens": gen["prompt_tokens"], "output_tokens": gen["output_tokens"]}
+
+
+# An answer is dropped if P(not stated) is above tau. Each LLM has its own scale, so tau was fitted per model on
+# train-split questions (60 for the 8B model, 100 for the 3B): the value that flags most unanswerable questions
+# while at most 10% of the answerable ones are refused.
+CHECK_TAU = {"llama3.1:8b": 0.1, "llama3.2:3b": 0.5}
+
+
+def check_threshold(cfg: Config, model: str) -> float:
+    return cfg.check_tau if cfg.check_tau >= 0 else CHECK_TAU.get(model, 0.5)
+
+
+def apply_check(row: Dict[str, Any], tau: float) -> Dict[str, Any]:
+    """Replace an answer by "Unanswerable" if the check says with more than tau that it is not stated."""
+    if row["is_unanswerable_flag"] or row["p_not_stated"] <= tau:
+        return row
+    return {**row, "answer": "Unanswerable", "is_unanswerable_flag": True, "flag_type": "second check"}
+
+
 # %% [dev3] Run Pipeline B
 def abstention_scores(flags: Sequence[bool], truth: Sequence[bool]) -> Dict[str, Any]:
     """Unanswerable-question detection as a binary task (positive class = unanswerable)."""
@@ -179,43 +217,53 @@ def run_dev3(cfg: Config) -> Dict[str, Any]:
     if cfg.retrieval_scope not in ("article", "corpus"):
         raise ValueError("RETRIEVAL_SCOPE must be 'article' or 'corpus'")
     data = ensure_dataset(cfg)
-    ex = data["examples"]
+    ex = pipeline_b_examples(cfg, data)
+    stories = {e["story_id"] for e in ex}
+    documents = [d for d in data["rag_documents"] if d["story_id"] in stories]
     llm = OllamaClient(cfg.ollama_host, cfg.ollama_model, cfg.ollama_fallback)     # fail early if Ollama is down
     print(f"[rag] generator: {llm.model} via {llm.host}")
     t0 = time.time()
-    index = build_index(cfg, data["rag_documents"])
+    index = build_index(cfg, documents)
     qvecs = embed(cfg, [e["question"] for e in ex])
-    print(f"[rag] {len(data['rag_documents'])} articles -> {len(index.chunks)} chunks, indexed in {time.time() - t0:.1f} s on CPU")
+    print(f"[rag] {len(ex)} of {len(data['examples'])} sample questions, {len(documents)} articles -> {len(index.chunks)} chunks, indexed in {time.time() - t0:.1f} s on CPU")
     report = retrieval_report(ex, index, qvecs)
     print("\nRetrieval check: share of answerable questions whose gold span lies inside a retrieved chunk")
     print("  scope     " + "".join(f"  top-{k:<3}" for k in report["article"]))
     for scope, row in report.items():
         print(f"  {scope:<10}" + "".join(f"  {v:.3f} " if v is not None else "  n/a   " for v in row.values()))
+    k = str(cfg.retrieve_k)
+    if report["article"].get(k) is not None:
+        print(f"  Why 'article' is the default: 'unanswerable' in NewsQA means 'not in THIS article'. The price of the harder setting:\n"
+              f"  the top {k} passages hold the answer for {report['article'][k]:.0%} of questions within the article, and for {report['corpus'][k]:.0%} across all {len(documents)} articles.")
 
     cache = JsonlCache(cfg.path("cache_pipeline_b.jsonl"))
+    tau = check_threshold(cfg, llm.model)
+    print(f"[check] second check on: \"Unanswerable\" if P(not stated) > {tau}")
     results = []
     for e, v in tqdm(list(zip(ex, qvecs)), desc="Pipeline B (generation)"):
         hits = index.search(v, cfg.retrieve_k, e["story_id"] if cfg.retrieval_scope == "article" else None)
-        prompt = build_rag_prompt(e["question"], hits)
-        gen = cache.get_or_compute(fingerprint("B1", llm.model, RAG_SYSTEM, prompt),
-                                   lambda p=prompt: llm.chat(RAG_SYSTEM, p, max_tokens=96))
+        row = generate(cfg, llm, cache, e["question"], hits)
         results.append({"id": e["id"], "question": e["question"], "is_unanswerable": e["is_unanswerable"],
                         "gold_answers": gold_texts(e), "retrieved": hits, "gold_retrieved": gold_is_retrieved(e, hits),
-                        "raw_response": gen["text"], **parse_answer(gen["text"]), "seconds": gen["seconds"],
-                        "prompt_tokens": gen["prompt_tokens"], "output_tokens": gen["output_tokens"]})
+                        **apply_check(row, tau), "flag_without_check": row["is_unanswerable_flag"]})
 
-    det = abstention_scores([r["is_unanswerable_flag"] for r in results], [r["is_unanswerable"] for r in results])
+    truth = [r["is_unanswerable"] for r in results]
+    before = abstention_scores([r["flag_without_check"] for r in results], truth)
+    det = abstention_scores([r["is_unanswerable_flag"] for r in results], truth)
     payload = {"metadata": {"pipeline": "B-rag", "model": llm.model, "embed_model": cfg.embed_model, "dataset_id": dataset_id(data),
                             "source_file": data["metadata"]["source_file"], "retrieval_scope": cfg.retrieval_scope,
                             "retrieve_k": cfg.retrieve_k, "chunk_tokens": cfg.chunk_tokens, "chunk_overlap": cfg.chunk_overlap,
-                            "n_chunks": len(index.chunks), "retrieval_hit_rate": report, "unanswerable_detection": det},
+                            "n_chunks": len(index.chunks), "retrieval_hit_rate": report, "check_tau": tau,
+                            "check_auc": auc([r["p_not_stated"] for r in results], truth), "unanswerable_detection": det,
+                            "unanswerable_detection_without_check": before},
                "results": results}
     save_json(payload, cfg.path("pipeline_b_outputs.json"))
-    show_dev3_cases(results, det)
+    show_dev3_cases(results, det, before)
+    print(f"  the check's P(not stated) separates the two groups with AUC {payload['metadata']['check_auc']:.2f} (0.50 = guessing, 1.00 = perfect)")
     return payload
 
 
-def show_dev3_cases(results: List[Dict[str, Any]], det: Dict[str, Any]) -> None:
+def show_dev3_cases(results: List[Dict[str, Any]], det: Dict[str, Any], before: Dict[str, Any]) -> None:
     kinds = [("ANSWERABLE, answered", lambda r: not r["is_unanswerable"] and not r["is_unanswerable_flag"] and best_over_golds(token_f1, r["answer"], r["gold_answers"]) >= 0.5),
              ("UNANSWERABLE, flagged \"Unanswerable\"", lambda r: r["is_unanswerable"] and r["is_unanswerable_flag"]),
              ("ANSWERABLE, wrongly flagged (failure)", lambda r: not r["is_unanswerable"] and r["is_unanswerable_flag"]),
@@ -229,14 +277,16 @@ def show_dev3_cases(results: List[Dict[str, Any]], det: Dict[str, Any]) -> None:
         r = hits[0]
         print(f"  Question           : {r['question']}\n  Retrieved context  :")
         for h in r["retrieved"]:
-            print(wrap(f"[cos {h['score']:.3f}] {h['text']}", indent=6, max_chars=260))
+            print(wrap(f"[cos {h['score']:.3f}] {h['text']}", indent=6, max_chars=10_000))     # in full, so the answer sentence is visible
         print(f"  Ground truth       : {r['gold_answers'] or 'UNANSWERABLE'}")
         print(f"  Gold in context    : {r['gold_retrieved'] if r['gold_retrieved'] is not None else 'n/a'}")
         print(f"  Generated response : {r['raw_response']}")
+        print(f"  P(not stated)      : {r['p_not_stated']:.3f}   (second check)\n  Final output       : {r['answer']}")
         print(f"  Unanswerable flag  : {r['is_unanswerable_flag']}" + (f"  ({r['flag_type']})" if r["flag_type"] else ""))
     print("\nUNANSWERABLE FLAG vs GROUND TRUTH")
     print(f"                        flagged   answered\n  truly unanswerable    {det['tp']:>7}   {det['fn']:>8}\n  truly answerable      {det['fp']:>7}   {det['tn']:>8}")
     print(f"  accuracy {det['accuracy']:.3f} | precision {det['precision']:.3f} | recall {det['recall']:.3f} | F1 {det['f1']:.3f}")
+    print(f"  the LLM alone, without the second check: {before['tp']} of {before['tp'] + before['fn']} unanswerable flagged, {before['fp']} of {before['fp'] + before['tn']} answerable wrongly flagged")
     soft = sum(r["flag_type"] == "paraphrased" for r in results)
     print(f"  refusals not using the exact word: {soft}\n  mean generation time: {np.mean([r['seconds'] for r in results]):.1f} s per question (CPU)")
 
@@ -257,6 +307,10 @@ def self_test_dev3() -> None:
     for raw, flag in [("Unanswerable", True), ("**Unanswerable.**", True), ("The passages do not say.", True), ("No information is given.", True),
                       ("Barack Obama", False), ("No", False), ("No one was hurt", False), ("It is not guilty", False)]:
         expect(parse_answer(raw)["is_unanswerable_flag"] == flag, f"parse {raw!r} -> flag={flag}")
+    row = {"answer": "Paris", "is_unanswerable_flag": False, "flag_type": None, "p_not_stated": 0.7}
+    expect(apply_check(row, 0.8) == row and apply_check(row, 0.6)["answer"] == "Unanswerable", "the second check overrides an answer only above tau")
+    expect(build_check_prompt("Q?", [{"story_id": "a", "start": 0, "text": "T"}]).startswith(build_context([{"story_id": "a", "start": 0, "text": "T"}])),
+           "answer and check share the same beginning")
     d = abstention_scores([True, True, False, False], [True, False, True, False])
     expect((d["tp"], d["fp"], d["fn"], d["tn"]) == (1, 1, 1, 1) and d["f1"] == 0.5, "abstention confusion matrix")
 

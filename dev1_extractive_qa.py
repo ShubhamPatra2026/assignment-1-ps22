@@ -40,11 +40,33 @@ def decode_window(start: np.ndarray, end: np.ndarray, offsets: Sequence[Tuple[in
     return spans
 
 
+def whole_words(text: str, s: int, e: int) -> Tuple[int, int]:
+    """Widen a span that starts or ends inside a word ("ers Association") or a number ("200" in "1,200").
+    Needed because RoBERTa scores sub-word pieces, not words."""
+    def joined(i: int) -> bool:                                # is there no word border between text[i - 1] and text[i]?
+        if not 0 < i < len(text):
+            return False
+        a, b = text[i - 1], text[i]
+        if a.isalnum() and b.isalnum():
+            return True
+        return (a in ",." and b.isdigit() and i > 1 and text[i - 2].isdigit()) or (
+            b in ",." and a.isdigit() and i + 1 < len(text) and text[i + 1].isdigit())
+    while joined(s):
+        s -= 1
+    while joined(e):
+        e += 1
+    return s, e
+
+
 def merge_spans(context: str, spans: Iterable[Tuple[float, int, int]], keep: int = 50) -> List[Dict[str, Any]]:
     """Pool spans from all windows. The same answer text found twice (overlapping windows, or the name
-    repeated in the article) is one candidate with its best score, so Top-K holds K different answers."""
+    repeated in the article) is one candidate with its best score, so Top-K holds K different answers.
+    Spans are widened to whole words first, so "Bank" cut out of "Bankers" cannot take a place of its own."""
     out, seen = [], set()
     for score, s, e in sorted(spans, key=lambda x: -x[0]):
+        raw = context[s:e]
+        s, e = s + len(raw) - len(raw.lstrip()), e - (len(raw) - len(raw.rstrip()))
+        s, e = whole_words(context, s, e) if s < e else (s, e)
         text = context[s:e]
         s, text = s + len(text) - len(text.lstrip()), text.strip()
         key = normalize_answer(text)
@@ -122,17 +144,6 @@ def rank_candidates(pool: Dict[str, Any], tau: float, temperature: float, k: int
     }
 
 
-def fit_threshold(diffs: Sequence[float], span_scores: Sequence[float], unans: Sequence[bool]) -> float:
-    """tau maximising the SQuAD-2.0 objective on calibration data: an unanswerable question scores 1 if
-    flagged; an answerable one scores its token-F1 if not flagged. diffs = null - best_span."""
-    d, f, u = np.asarray(diffs, float), np.asarray(span_scores, float), np.asarray(unans, bool)
-    cuts = np.unique(d)
-    grid = np.concatenate([[cuts[0] - 1], (cuts[:-1] + cuts[1:]) / 2, [cuts[-1] + 1]])
-    value = np.array([np.where(d > t, u, np.where(u, 0.0, f)).mean() for t in grid])
-    best = np.flatnonzero(np.isclose(value, value.max()))
-    return float(grid[best[len(best) // 2]])                   # middle of the best ties: least brittle
-
-
 def fit_temperature(pools: List[Dict[str, Any]], correct: Callable[[int, Dict[str, Any]], bool], tau: float) -> float:
     """One-parameter temperature scaling: minimise the log-loss of 'the top option is correct'."""
     ok = None
@@ -162,7 +173,7 @@ def score_dataset(cfg: Config, data: Dict[str, Any], label: str, qa_box: Dict[st
         return {**pool, "seconds": round(time.time() - t0, 3)}
 
     setting = (cfg.qa_model, cfg.max_length, cfg.doc_stride, cfg.max_answer_tokens)
-    return [cache.get_or_compute(fingerprint("A1", setting, ex["question"], ex["context"]), lambda ex=ex: compute(ex))
+    return [cache.get_or_compute(fingerprint("A2", setting, ex["question"], ex["context"]), lambda ex=ex: compute(ex))
             for ex in tqdm(data["examples"], desc=f"Pipeline A ({label})")]
 
 
@@ -248,6 +259,9 @@ def self_test_dev1() -> None:
     expect(decode_window(s, e, off, ctx, 1)[0] == (7.0, 4, 9), "maximum answer length is enforced")
     merged = merge_spans("The Obama and Obama", [(3., 0, 9), (5., 14, 19), (1., 10, 13)])
     expect([m["text"] for m in merged] == ["Obama", "and"], "repeated answers merge into the best-scoring one")
+    say = "The Teachers Association paid 1,200 dollars."
+    expect([m["text"] for m in merge_spans(say, [(3., 8, 24), (2., 32, 35)])] == ["Teachers Association", "1,200"],
+           "spans that start inside a word or number are widened")
     pool = {"null_logit": 4.0, "spans": [{"text": "x", "start": 0, "end": 1, "logit": 5.0},
                                          {"text": "y", "start": 2, "end": 3, "logit": 2.0}]}
     a, b = rank_candidates(pool, 0.0, 2.0, 10), rank_candidates(pool, -2.0, 2.0, 10)

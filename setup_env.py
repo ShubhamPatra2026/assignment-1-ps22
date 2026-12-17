@@ -201,7 +201,8 @@ def setup_ollama() -> str:
     log = SETUP_HOME / "ollama_server.log"
     with open(log, "ab") as out:
         subprocess.Popen([exe, "serve"], stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True,
-                         env={**os.environ, "OLLAMA_HOST": address})
+                         env={"LLAMA_ARG_CACHE_RAM": "0",          # do not keep old prompts in memory: it grows by gigabytes
+                              **os.environ, "OLLAMA_HOST": address})
     for _ in range(60):
         if _server_up(host):
             _say("ollama", f"server started at {host} ({exe})")

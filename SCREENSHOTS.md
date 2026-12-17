@@ -18,7 +18,7 @@ whoami; hostname; date; grep PRETTY_NAME /etc/os-release; lscpu | grep "Model na
 
 | # | Capture |
 |---|---|
-| 1a | Dataset summary: 75 answerable, 25 unanswerable, filtered `badQuestion` count |
+| 1a | Dataset summary: 375 answerable, 125 unanswerable, filtered `badQuestion` count |
 | 1b | `[calibration]` line with tau and temperature |
 | 1c | TEST CASE *answered correctly*: question, ground truth, all 10 ranked candidates with confidence |
 | 1d | TEST CASE *correctly flagged*: `no_answer flag=True` |
@@ -29,7 +29,7 @@ whoami; hostname; date; grep PRETTY_NAME /etc/os-release; lscpu | grep "Model na
 | # | Capture |
 |---|---|
 | 2a | Unit tests with hand-computed values |
-| 2b | Table with Recall@K, MRR and MAP in four settings |
+| 2b | Table with Recall@K, MRR and MAP in five settings |
 | 2c | `artifacts/fig_recall_at_k.png`, the mandatory plot |
 | 2d | `artifacts/fig_diagnostics_a.png` |
 | 2e | Near-miss table from Critical Analysis 2 |
@@ -40,9 +40,10 @@ whoami; hostname; date; grep PRETTY_NAME /etc/os-release; lscpu | grep "Model na
 |---|---|
 | 3a | `~/.local/share/ps22/ollama/bin/ollama ps` while it runs, proving the model is local (just `ollama ps` if Ollama was already installed) |
 | 3b | Retrieval check, article and corpus |
-| 3c | TEST CASE *answered*: question, retrieved context, ground truth, generated response |
+| 3c | TEST CASE *answered*: question, full retrieved passages, ground truth, generated response. Take two screenshots if it does not fit |
 | 3d | TEST CASE *flagged "Unanswerable"* |
-| 3e | Table UNANSWERABLE FLAG vs GROUND TRUTH |
+| 3e | Table UNANSWERABLE FLAG vs GROUND TRUTH, with the line for the LLM alone |
+| 3f | Optional: the demo cell, or `python demo_ask.py "your question" --article 0` |
 
 ## Developer 4: `python dev4_generative_eval_synthesis.py`
 
@@ -55,6 +56,8 @@ whoami; hostname; date; grep PRETTY_NAME /etc/os-release; lscpu | grep "Model na
 | 4e | Human correlation table, after the rating sheets are filled in |
 
 ## Before submitting
+
+Save the screenshots in a folder called `screenshots` next to the notebook. Then run `python tools/make_submission.py`: it checks most of this list and builds the zip.
 
 - [ ] Names and BITS IDs are in the first notebook cell
 - [ ] The notebook was run top to bottom on the Virtual Lab with the real NewsQA file, and the outputs are saved in it

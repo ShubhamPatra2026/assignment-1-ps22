@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Builds Part A from Part B, so the two can never drift apart:
+Builds the complete notebook and script from the developer modules, so they can never drift apart:
     Assignment1_PS22_Complete.ipynb   the notebook to run and submit
     assignment1_ps22_complete.py      the same code as one script
 
@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MODULES = ["newsqa_loader", "psqa_common", "dev1_extractive_qa", "dev2_extractive_eval_analysis", "dev3_rag_qa_ollama",
-           "dev4_generative_eval_synthesis"]
+           "dev4_generative_eval_synthesis", "demo_ask"]
 
 
 def code_cells(module: str) -> list:
@@ -45,10 +45,12 @@ INTRO = """# Assignment 1 (PS22): Building and Evaluating Question Answering Sys
 **To run:** put `combined-newsqa-data-v1.json` next to this notebook and choose *Run All*. The notebook installs what is missing (Python packages, Ollama, the models), starts the LLM server and runs everything. Finished work is saved, so after an interruption *Run All* continues where it stopped."""
 
 SETTINGS = '''# Settings for this run. Change a value here, then Run All.
+# Quick trial: SAMPLE_SIZE 40, SAMPLE_SIZE_B 12, CALIB_SIZE 40.
 import os
 SETTINGS = {
-    "SAMPLE_SIZE": "100",             # questions: 75% answerable, 25% unanswerable. Use 12 for a quick trial
-    "CALIB_SIZE": "80",               # separate questions used only to tune the no-answer threshold
+    "SAMPLE_SIZE": "500",             # Pipeline A (about 1 second each): 75% answerable, 25% unanswerable
+    "SAMPLE_SIZE_B": "100",           # Pipeline B and its judges: a part of the same questions, because the LLM is slow
+    "CALIB_SIZE": "400",              # separate train questions used only to tune Pipeline A's no-answer threshold
     "OLLAMA_MODEL": "llama3.1:8b",    # or llama3.2:3b (faster, weaker)
     "JUDGE_MODEL": "",                # "" = the same model; a different one avoids self-judging bias
 }
@@ -82,21 +84,26 @@ def build() -> None:
     add_md("# 1. Shared foundations\nDataset loader, configuration, text matching, checkpoints and the Ollama client.")
     add_code("newsqa_loader")
     add_code("psqa_common")
-    add_md("# 2. Pipeline A: extractive QA (Developer 1)\nLong articles are read in overlapping windows (384 tokens, stride 128). Every valid start/end pair is scored, "
+    add_md("# 2. Part A, Pipeline A: extractive QA (Developer 1)\nLong articles are read in overlapping windows (384 tokens, stride 128). Every valid start/end pair is scored, "
            "duplicates are merged, and \"no answer\" competes with the spans for probability. The no-answer threshold and the temperature are fitted on separate train-split questions.")
     add_code("dev1_extractive_qa")
     cells.append(("code", "RUN: Pipeline A", "self_test_dev1()\ncfg = Config()\npipeline_a = run_dev1(cfg)"))
-    add_md("# 3. Evaluating Pipeline A (Developer 2)\n\n" + theory("theory_a"))
+    add_md("# 3. Part A, evaluating Pipeline A (Developer 2)\n\n" + theory("theory_a"))
     add_code("dev2_extractive_eval_analysis")
     cells.append(("code", "RUN: Recall@K, MRR, MAP, plots, Critical Analyses 1 and 2", "self_test_dev2()\nmetrics_a = run_dev2(cfg)"))
     add_md("### Our interpretation of Pipeline A\n*Write this in your own words, using the tables and plots above (see ANALYSIS.md for a guide).*\n\n"
            "- **Useful K and why:**\n- **Two near-miss cases, explained from the article:**\n- **What the confidence values tell a user:**")
-    add_md("# 4. Pipeline B: generative QA with retrieval (Developer 3)\nArticle → sentence-aware overlapping chunks → MiniLM embeddings → cosine Top-4 → grounded prompt → local LLM → answer or `Unanswerable`.")
+    add_md("# 4. Part B, Pipeline B: generative QA with retrieval (Developer 3)\nArticle → sentence-aware overlapping chunks → MiniLM embeddings → cosine Top-4 → grounded prompt → local LLM → answer or `Unanswerable` → second check.\n\n"
+           "Small LLMs rarely refuse by themselves. A second request therefore asks only whether the passages state the answer, and reads the probability of \"No\". "
+           "Above a limit, fitted per model on train-split questions, the answer is replaced by `Unanswerable`.")
     add_code("dev3_rag_qa_ollama")
     cells.append(("code", "RUN: Pipeline B", "self_test_dev3()\npipeline_b = run_dev3(cfg)"))
-    add_md("# 5. Evaluating Pipeline B and comparing the pipelines (Developer 4)\n\n" + theory("theory_b"))
+    add_md("# 5. Part B, evaluating Pipeline B and comparing the pipelines (Developer 4)\n\n" + theory("theory_b"))
     add_code("dev4_generative_eval_synthesis")
     cells.append(("code", "RUN: Faithfulness, Answer Relevance, comparison", "self_test_dev4()\nmetrics_b = run_dev4(cfg)"))
+    add_md("# 6. Demo: ask both pipelines your own question (Developers 1 and 3)\nChange the question or the article number and run the cell again. The second example asks for something the article cannot contain.")
+    add_code("demo_ask")
+    cells.append(("code", "RUN: demo", 'list_articles(cfg)\nask(cfg, "What is this story about?", article=0)\nask(cfg, "What is the population of the planet Mars?", article=0);'))
     add_md("### Our conclusions\n*Write this in your own words.*\n\n- **Which pipeline we would deploy, and for what:**\n- **Which metric misled us most, with an example:**\n- **Agreement with our human ratings:**")
 
     # Safety: one namespace, so a function defined twice would silently replace the first.

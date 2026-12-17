@@ -43,10 +43,21 @@ VERIFY_SCHEMA = {"type": "object", "required": ["verdicts"], "properties": {"ver
     "properties": {"claim_id": {"type": "integer"}, "evidence": {"type": "string"}, "supported": {"type": "boolean"}}}}}}
 
 
-def clean_claims(claims: Sequence[Any], answer: str) -> List[str]:
+def answer_claim(question: str, answer: str) -> str:
+    """The plainest claim: the question together with the answer. Nothing can get lost in it."""
+    return f"The answer to the question \"{question}\" is: {answer}"
+
+
+def clean_claims(claims: Sequence[Any], question: str, answer: str) -> List[str]:
     """Remove restatements, which small LLMs produce often and which would distort the claim ratio. Claims with the
     same content words are one claim, and a short answer without "and" or a comma can only carry one fact: we keep
-    the claim that contains most of the answer's words ("opened on 4 May 1931", not just "opened")."""
+    the claim that contains most of the answer's words ("opened on 4 May 1931", not just "opened").
+
+    The answer itself must survive: asked where someone got dual nationality, the LLM can turn the answer "Spain"
+    into "He was given dual nationality", and the judge would then check the wrong statement. If the claims lost a
+    short answer, or most of a long one, question plus answer is used as the only claim."""
+    stems = lambda text: {w[:5] for w in content_words(text)}  # noqa: E731
+    target = stems(answer)
     out, seen = [], set()
     for c in claims:
         key = frozenset(content_words(c)) if isinstance(c, str) else frozenset()
@@ -55,8 +66,10 @@ def clean_claims(claims: Sequence[Any], answer: str) -> List[str]:
             out.append(c.strip())
     single = len(answer.split()) <= 6 and not re.search(r",|;|\band\b", answer)
     if single and out:
-        target = set(content_words(answer))
-        return [max(out, key=lambda c: len(target & set(content_words(c))))]      # ties: the first one
+        out = [max(out, key=lambda c: len(target & stems(c)))]                   # ties: the first one
+    kept = len(target & set().union(*map(stems, out))) / len(target) if target and out else 0.0
+    if kept < (1.0 if single else 0.5):
+        return [answer_claim(question, answer)]
     return out[:8]
 
 
@@ -87,9 +100,7 @@ def judge_context(b: Dict[str, Any]) -> str:
 
 def judge_faithfulness(llm: OllamaClient, question: str, answer: str, context: str) -> Dict[str, Any]:
     got = llm.chat_json(CLAIM_SYSTEM, f"Question: {question}\nAnswer: {answer}", CLAIM_SCHEMA, 256)
-    claims = clean_claims((got or {}).get("claims", []), answer)
-    if not claims:                                                    # always check something: the answer itself
-        claims = [f"The answer to the question \"{question}\" is: {answer}"]
+    claims = clean_claims((got or {}).get("claims", []), question, answer)
     # Double quotes inside the article make small LLMs end a JSON string too early, which cuts the evidence short.
     plain = lambda t: re.sub(r'["“”]', "'", t)  # noqa: E731
     listing = "\n".join(f"{i}. {c}" for i, c in enumerate(claims, 1))
@@ -105,7 +116,8 @@ def judge_faithfulness(llm: OllamaClient, question: str, answer: str, context: s
 
 # %% [dev4] Judge 2: Answer Relevance (the context is deliberately not shown)
 RELEVANCE_SYSTEM = """You rate how well an ANSWER addresses a QUESTION. You are NOT told whether the answer is true, and you must not judge truth.
-A short answer such as a name, number or phrase is perfectly good if it is the kind of thing the question asks for.
+A short answer such as a name, number or phrase is perfectly good if it is the kind of thing the question asks for:
+a weekday, date or time for "when", a place for "where", a person or organisation for "who", an amount for "how many".
 
 directness (1-5): 5 = gives exactly the kind of information asked for; 3 = partly or indirectly; 1 = misses the question or only restates it, even if it is fluent.
 conciseness (1-5): 5 = nothing unnecessary; 3 = some padding; 1 = mostly filler or repetition.
@@ -183,7 +195,7 @@ def run_probes(cfg: Config, llm: OllamaClient, cache: JsonlCache) -> Dict[str, A
     print(f"\nJudge check on 11 invented cases with known answers (judge: {llm.model})")
     good, cos = 0, {"good": [], "bad": []}
     for q, a, label in PROBES_FAITH:
-        r = cache.get_or_compute(fingerprint("F3", llm.model, CLAIM_SYSTEM, VERIFY_SYSTEM, q, a, PROBE_CONTEXT),
+        r = cache.get_or_compute(fingerprint("F4", llm.model, CLAIM_SYSTEM, VERIFY_SYSTEM, q, a, PROBE_CONTEXT),
                                  lambda q=q, a=a: judge_faithfulness(llm, q, a, PROBE_CONTEXT))
         ok = r["faithfulness"] is not None and (r["faithfulness"] >= 0.75 if label else r["faithfulness"] <= 0.25)
         good += ok
@@ -389,8 +401,10 @@ def run_dev4(cfg: Config) -> Dict[str, Any]:
     Bj = load_json(cfg.path("pipeline_b_outputs.json"), "dev3_rag_qa_ollama.py")
     check_same_dataset(Aj, data, "pipeline_a_outputs.json")
     check_same_dataset(Bj, data, "pipeline_b_outputs.json")
-    ex = {e["id"]: e for e in data["examples"]}
-    A, B = ({r["id"]: r for r in x["results"]} for x in (Aj, Bj))
+    # Pipeline B answers part of Pipeline A's sample. Everything below compares the two on B's questions only.
+    B = {r["id"]: r for r in Bj["results"]}
+    A = {r["id"]: r for r in Aj["results"] if r["id"] in B}
+    ex = {e["id"]: e for e in data["examples"] if e["id"] in B}
     llm = OllamaClient(cfg.ollama_host, cfg.judge_model or Bj["metadata"]["model"])
     cache = JsonlCache(cfg.path("cache_judge.jsonl"))
     probes = run_probes(cfg, llm, cache)
@@ -411,7 +425,7 @@ def run_dev4(cfg: Config) -> Dict[str, Any]:
         row["a_answer_score"] = float(row["a_correct"]) if b["is_unanswerable"] else a_f1
         if not b["is_unanswerable_flag"]:
             context = judge_context(b)
-            fa = cache.get_or_compute(fingerprint("F3", llm.model, CLAIM_SYSTEM, VERIFY_SYSTEM, b["question"], b["answer"], context),
+            fa = cache.get_or_compute(fingerprint("F4", llm.model, CLAIM_SYSTEM, VERIFY_SYSTEM, b["question"], b["answer"], context),
                                       lambda: judge_faithfulness(llm, b["question"], b["answer"], context))
             re_ = cache.get_or_compute(fingerprint("R1", llm.model, RELEVANCE_SYSTEM, b["question"], b["answer"]),
                                        lambda: judge_relevance(cfg, llm, b["question"], b["answer"]))
@@ -438,7 +452,7 @@ def run_dev4(cfg: Config) -> Dict[str, Any]:
         wrong = next((B[j]["answer"] for j in sure[n + 1:] + sure[:n] if ex[j]["story_id"] != ex[i]["story_id"]
                       and normalize_answer(B[j]["answer"]) not in normalize_answer(context)), None)
         if wrong:
-            swapped.append(cache.get_or_compute(fingerprint("F3", llm.model, CLAIM_SYSTEM, VERIFY_SYSTEM, B[i]["question"], wrong, context),
+            swapped.append(cache.get_or_compute(fingerprint("F4", llm.model, CLAIM_SYSTEM, VERIFY_SYSTEM, B[i]["question"], wrong, context),
                                                 lambda: judge_faithfulness(llm, B[i]["question"], wrong, context))["faithfulness"])
     swapped = [f for f in swapped if f is not None]
     summary["judge_audit"] = {"n_supported": len(sure), "wrongly_rejected": sum(per[i]["faithfulness"] < 1 for i in sure),
@@ -521,8 +535,10 @@ def self_test_dev4() -> None:
     expect(is_circular("Who designed the bridge?", "The bridge was designed by its designer."), "word variants do not hide circularity")
     expect(score_relevance(5, 5, False, 0) == 1 and score_relevance(1, 5, False, 0) == 0 and score_relevance(5, 5, True, 0) == 0,
            "relevance: perfect = 1, off-topic = 0, circular = 0")
-    expect(clean_claims(["Penrose designed it.", "It was designed by Penrose."], "Ada Penrose") == ["Penrose designed it."], "restated claims collapse into one")
-    expect(clean_claims(["The bridge opened.", "It opened on 4 May 1931."], "It opened on 4 May 1931.") == ["It opened on 4 May 1931."],
+    expect(clean_claims(["Ada Penrose designed it.", "It was designed by Ada Penrose."], "Who designed it?", "Ada Penrose") == ["Ada Penrose designed it."],
+           "restated claims collapse into one")
+    expect(clean_claims(["He was given dual nationality."], "Where did he get dual nationality?", "Spain")[0].endswith("is: Spain"), "a claim that lost the answer is replaced")
+    expect(clean_claims(["The bridge opened.", "It opened on 4 May 1931."], "When did it open?", "It opened on 4 May 1931.") == ["It opened on 4 May 1931."],
            "the claim that carries the answer is kept")
     r = mcnemar_exact([1, 1, 1, 1, 1, 0], [0, 0, 0, 0, 0, 0])
     expect(r["only_a_correct"] == 5 and abs(r["p_value"] - 2 / 32) < 1e-12, "exact McNemar p = 2/2^5")

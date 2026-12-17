@@ -18,10 +18,12 @@
 
 # %% Settings
 # Settings for this run. Change a value here, then Run All.
+# Quick trial: SAMPLE_SIZE 40, SAMPLE_SIZE_B 12, CALIB_SIZE 40.
 import os
 SETTINGS = {
-    "SAMPLE_SIZE": "100",             # questions: 75% answerable, 25% unanswerable. Use 12 for a quick trial
-    "CALIB_SIZE": "80",               # separate questions used only to tune the no-answer threshold
+    "SAMPLE_SIZE": "500",             # Pipeline A (about 1 second each): 75% answerable, 25% unanswerable
+    "SAMPLE_SIZE_B": "100",           # Pipeline B and its judges: a part of the same questions, because the LLM is slow
+    "CALIB_SIZE": "400",              # separate train questions used only to tune Pipeline A's no-answer threshold
     "OLLAMA_MODEL": "llama3.1:8b",    # or llama3.2:3b (faster, weaker)
     "JUDGE_MODEL": "",                # "" = the same model; a different one avoids self-judging bias
 }
@@ -241,7 +243,8 @@ def setup_ollama() -> str:
     log = SETUP_HOME / "ollama_server.log"
     with open(log, "ab") as out:
         subprocess.Popen([exe, "serve"], stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True,
-                         env={**os.environ, "OLLAMA_HOST": address})
+                         env={"LLAMA_ARG_CACHE_RAM": "0",          # do not keep old prompts in memory: it grows by gigabytes
+                              **os.environ, "OLLAMA_HOST": address})
     for _ in range(60):
         if _server_up(host):
             _say("ollama", f"server started at {host} ({exe})")
@@ -363,34 +366,65 @@ def _safe_float(x: Any) -> float:
         return 0.0
 
 
-def _extract_all_valid_spans(q_obj: Dict[str, Any], story_text: str) -> List[Dict[str, Any]]:
-    """All distinct spans from consensus, validatedAnswers and raw crowd answers (in that order)."""
-    spans: List[Dict[str, Any]] = []
-    seen = set()
-
-    def _add(s: Any, e: Any) -> None:
-        span = _clean_span(story_text, s, e)
-        if span is not None:
-            norm = " ".join(span["text"].lower().split())
-            if norm not in seen:
-                seen.add(norm)
-                spans.append(span)
-
-    consensus = q_obj.get("consensus") or {}
-    _add(consensus.get("s"), consensus.get("e"))
-    for va in q_obj.get("validatedAnswers") or []:
-        if isinstance(va, dict):
-            _add(va.get("s"), va.get("e"))
+def _crowd_answers(q_obj: Dict[str, Any], story_text: str) -> List[List[Tuple[int, int]]]:
+    """The spans of each crowdworker, with touching pieces of one answer joined."""
+    people = []
     for ans in q_obj.get("answers") or []:
         if not isinstance(ans, dict):
             continue
-        if isinstance(ans.get("sourcerAnswers"), list):
-            for sa in ans["sourcerAnswers"]:
-                if isinstance(sa, dict):
-                    _add(sa.get("s"), sa.get("e"))
-        else:
-            _add(ans.get("s"), ans.get("e"))
-    return spans
+        marked = ans["sourcerAnswers"] if isinstance(ans.get("sourcerAnswers"), list) else [ans]
+        joined: List[Tuple[int, int]] = []
+        for s, e in sorted((int(m["s"]), int(m["e"])) for m in marked if isinstance(m, dict) and _clean_span(story_text, m.get("s"), m.get("e"))):
+            if joined and not story_text[joined[-1][1]:s].strip():
+                joined[-1] = (joined[-1][0], max(joined[-1][1], e))
+            else:
+                joined.append((s, e))
+        people.append(joined)
+    return people
+
+
+def _consensus_span(q_obj: Dict[str, Any], story_text: str) -> Optional[Dict[str, Any]]:
+    """The agreed answer. If it is only a piece of a joined answer that at least two people gave, use the joined one."""
+    c = q_obj.get("consensus") or {}
+    span = _clean_span(story_text, c.get("s"), c.get("e"))
+    if span is None:
+        return None
+    votes: Dict[Tuple[int, int], int] = {}
+    for person in _crowd_answers(q_obj, story_text):
+        for s, e in person:
+            if s <= int(c["s"]) and int(c["e"]) <= e:
+                votes[(s, e)] = votes.get((s, e), 0) + 1
+    best = max(votes, key=lambda k: votes[k], default=None)
+    exact = votes.get((int(c["s"]), int(c["e"])), 0)
+    return _clean_span(story_text, *best) if best and votes[best] >= 2 and votes[best] > exact else span
+
+
+def _extract_all_valid_spans(q_obj: Dict[str, Any], story_text: str) -> List[Dict[str, Any]]:
+    """All distinct spans from consensus, validatedAnswers and raw crowd answers (in that order), each marked
+    "confirmed" if at least two people agree on it."""
+    spans: Dict[str, Dict[str, Any]] = {}
+    crowd_votes: Dict[str, int] = {}
+
+    def _add(s: Any, e: Any, confirmed: bool) -> str:
+        span = _clean_span(story_text, s, e)
+        if span is None:
+            return ""
+        norm = " ".join(span["text"].lower().split())
+        spans.setdefault(norm, {**span, "confirmed": False})
+        spans[norm]["confirmed"] |= confirmed
+        return norm
+
+    consensus = _consensus_span(q_obj, story_text) or {}
+    _add(consensus.get("start"), consensus.get("end"), True)
+    for va in q_obj.get("validatedAnswers") or []:
+        if isinstance(va, dict):
+            _add(va.get("s"), va.get("e"), _safe_float(va.get("count")) >= 1)
+    for person in _crowd_answers(q_obj, story_text):
+        for norm in {_add(s, e, False) for s, e in person} - {""}:
+            crowd_votes[norm] = crowd_votes.get(norm, 0) + 1        # one vote per crowdworker
+    for norm, votes in crowd_votes.items():
+        spans[norm]["confirmed"] |= votes >= 2
+    return list(spans.values())
 
 
 def load_stratified_newsqa(
@@ -446,7 +480,7 @@ def load_stratified_newsqa(
                 unanswerable.append({**record, "is_unanswerable": True,
                                      "consensus_answer": None, "all_valid_answers": []})
             else:
-                span = _clean_span(text, consensus.get("s"), consensus.get("e"))
+                span = _consensus_span(q_obj, text)
                 if span is None:                # annotators never reached a usable consensus
                     stats["filtered_ambiguous_or_invalid"] += 1
                     continue
@@ -459,6 +493,9 @@ def load_stratified_newsqa(
     rng = random.Random(seed)
     rng.shuffle(answerable)
     rng.shuffle(unanswerable)
+    for pool in (answerable, unanswerable):
+        for order, record in enumerate(pool):
+            record["draw_order"] = order
     n_unans = min(len(unanswerable), int(round(sample_size * unanswerable_ratio)))
     n_ans = min(len(answerable), sample_size - n_unans)
     selected = answerable[:n_ans] + unanswerable[:n_unans]
@@ -468,7 +505,7 @@ def load_stratified_newsqa(
     payload = {
         "metadata": {
             "source_file": src.name, "target_splits": list(target_splits), "seed": seed,
-            "requested_sample_size": sample_size, "unanswerable_ratio": unanswerable_ratio,
+            "format": 3, "requested_sample_size": sample_size, "unanswerable_ratio": unanswerable_ratio,
             "total_selected": len(selected), "selected_answerable": n_ans,
             "selected_unanswerable": n_unans,
             "unanswerable_pct": round(100.0 * n_unans / max(len(selected), 1), 2),
@@ -522,8 +559,9 @@ class Config:
     # Data
     newsqa_json: str = field(default_factory=lambda: _env("NEWSQA_JSON", "combined-newsqa-data-v1.json"))
     artifacts: str = field(default_factory=lambda: _env("ARTIFACTS_DIR", "artifacts"))
-    sample_size: int = field(default_factory=lambda: _env("SAMPLE_SIZE", 100))
-    calib_size: int = field(default_factory=lambda: _env("CALIB_SIZE", 80))
+    sample_size: int = field(default_factory=lambda: _env("SAMPLE_SIZE", 500))          # Pipeline A
+    sample_size_b: int = field(default_factory=lambda: _env("SAMPLE_SIZE_B", 100))      # Pipeline B: part of the same sample
+    calib_size: int = field(default_factory=lambda: _env("CALIB_SIZE", 400))
     unanswerable_ratio: float = 0.25
     seed: int = 42
     # Pipeline A
@@ -539,6 +577,7 @@ class Config:
     chunk_overlap: int = field(default_factory=lambda: _env("CHUNK_OVERLAP", 30))
     retrieve_k: int = field(default_factory=lambda: _env("RETRIEVE_K", 4))
     retrieval_scope: str = field(default_factory=lambda: _env("RETRIEVAL_SCOPE", "article"))
+    check_tau: float = field(default_factory=lambda: _env("CHECK_TAU", -1.0))     # second check; -1 = value for the model, 1 = off
     ollama_host: str = field(default_factory=lambda: _env("OLLAMA_HOST", "http://127.0.0.1:11434"))
     ollama_model: str = field(default_factory=lambda: _env("OLLAMA_MODEL", "llama3.1:8b"))
     ollama_fallback: str = field(default_factory=lambda: _env("OLLAMA_FALLBACK_MODEL", "llama3.2:3b"))
@@ -578,12 +617,20 @@ def best_over_golds(metric: Callable[[str, str], float], pred: str, golds: Itera
     return max((metric(pred, g) for g in golds), default=0.0)
 
 
-def gold_texts(example: Dict[str, Any], consensus_only: bool = False) -> List[str]:
+def gold_spans(example: Dict[str, Any], which: str = "confirmed") -> List[Dict[str, Any]]:
+    """Correct answers of one question.
+    'confirmed' (main results) : at least two people agree on the span (see newsqa_loader.py)
+    'all'                      : plus every span that a single crowdworker marked, including fragments like "He"
+    'consensus'                : only the one agreed span"""
     if example["is_unanswerable"]:
         return []
-    if consensus_only:
-        return [example["consensus_answer"]["text"]]
-    return [a["text"] for a in example["all_valid_answers"]] or [example["consensus_answer"]["text"]]
+    if which == "consensus":
+        return [example["consensus_answer"]]
+    return [a for a in example["all_valid_answers"] if which == "all" or a["confirmed"]]
+
+
+def gold_texts(example: Dict[str, Any], which: str = "confirmed") -> List[str]:
+    return [a["text"] for a in gold_spans(example, which)]
 
 
 def bootstrap_ci(values: Sequence[float], n_boot: int = 2000, seed: int = 42) -> Tuple[float, float, float]:
@@ -657,13 +704,21 @@ def ensure_dataset(cfg: Config, kind: str = "eval") -> Dict[str, Any]:
     if path.exists():
         data = json.loads(path.read_text(encoding="utf-8"))
         m = data["metadata"]
-        if (m.get("requested_sample_size"), m.get("seed"), m.get("unanswerable_ratio")) == (
-                size, cfg.seed, cfg.unanswerable_ratio):
+        if (m.get("format"), m.get("requested_sample_size"), m.get("seed"), m.get("unanswerable_ratio")) == (
+                3, size, cfg.seed, cfg.unanswerable_ratio):
             return data
         print(f"[data] {path} was built with different settings; rebuilding.")
     import platform
     cfg.path("made_on.txt").write_text(platform.system(), encoding="utf-8")     # see setup_artifacts_folder()
     return load_stratified_newsqa(cfg.newsqa_json, str(path), splits, size, cfg.unanswerable_ratio, seed=cfg.seed)
+
+
+def pipeline_b_examples(cfg: Config, data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The part of the evaluation sample that Pipeline B answers (an LLM on a CPU is slow). It is drawn the same
+    way, with the same share of unanswerable questions, so A and B can be compared on identical questions."""
+    n = min(cfg.sample_size_b, len(data["examples"]))
+    n_unans = int(round(n * cfg.unanswerable_ratio))
+    return [e for e in data["examples"] if e["draw_order"] < (n_unans if e["is_unanswerable"] else n - n_unans)]
 
 
 def dataset_id(data: Dict[str, Any]) -> str:
@@ -705,7 +760,7 @@ class OllamaClient:
                            f"Installed: {sorted(installed) or 'none'}")
 
     def chat(self, system: str, user: str, max_tokens: int = 128, schema: Optional[dict] = None,
-             seed: int = 42) -> Dict[str, Any]:
+             seed: int = 42, top_logprobs: int = 0) -> Dict[str, Any]:
         body: Dict[str, Any] = {
             "model": self.model, "stream": False, "keep_alive": "30m",
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -713,6 +768,8 @@ class OllamaClient:
         }
         if schema is not None:
             body["format"] = schema
+        if top_logprobs:
+            body.update(logprobs=True, top_logprobs=top_logprobs)
         error: Optional[Exception] = None
         for attempt in range(3):
             try:
@@ -721,13 +778,26 @@ class OllamaClient:
                 r.raise_for_status()
                 d = r.json()
                 return {"text": d["message"]["content"].strip(), "seconds": round(time.time() - t0, 2),
-                        "prompt_tokens": d.get("prompt_eval_count", 0), "output_tokens": d.get("eval_count", 0)}
+                        "prompt_tokens": d.get("prompt_eval_count", 0), "output_tokens": d.get("eval_count", 0), **({"logprobs": d.get("logprobs")} if top_logprobs else {})}
             except (requests.RequestException, KeyError, ValueError) as e:
                 error = e
                 print(f"[ollama] attempt {attempt + 1}/3 failed: {type(e).__name__}: {e}")
                 time.sleep(2 * (attempt + 1))
         raise ConnectionError(f"Ollama failed three times: {error}. Progress is checkpointed; "
                               "check 'ollama serve' and re-run to resume.")
+
+    def yes_probability(self, system: str, user: str) -> Dict[str, Any]:
+        """Ask a yes/no question and return P(yes) = p("Yes") / (p("Yes") + p("No")) for the first generated word.
+        An Ollama version without log-probabilities gives a plain 1.0 or 0.0 instead."""
+        out = self.chat(system, user, 2, top_logprobs=20)
+        mass = {"yes": 0.0, "no": 0.0}
+        for option in ((out["logprobs"] or [{}])[0].get("top_logprobs") or []):
+            word = option["token"].strip().lower()
+            if word in mass:
+                mass[word] += float(np.exp(option["logprob"]))
+        total = sum(mass.values())
+        p = mass["yes"] / total if total else float(out["text"].lower().startswith("yes"))
+        return {"p_yes": round(p, 6), "has_logprobs": bool(total), "seconds": out["seconds"]}
 
     def chat_json(self, system: str, user: str, schema: dict, max_tokens: int = 512) -> Optional[dict]:
         """Schema-constrained call. Returns None (a *judge failure*, never a score) if no valid JSON results."""
@@ -739,6 +809,27 @@ class OllamaClient:
             except json.JSONDecodeError:
                 pass                                 # usually truncated output: try once more
         return None
+
+# %% [common] No-answer detection (score in Pipeline A: logit difference, in Pipeline B: P("not stated"))
+def auc(scores: Sequence[float], positive: Sequence[bool]) -> float:
+    """Chance that a random positive case scores higher than a random negative one. It needs no threshold:
+    0.5 is guessing, 1.0 is perfect separation."""
+    s, y = np.asarray(scores, float), np.asarray(positive, bool)
+    if y.all() or not y.any():
+        return float("nan")
+    diff = s[y][:, None] - s[~y][None, :]
+    return float(((diff > 0) + 0.5 * (diff == 0)).mean())
+
+
+def fit_threshold(scores: Sequence[float], answer_scores: Sequence[float], unans: Sequence[bool]) -> float:
+    """Threshold tau: "no answer" is given when score > tau. It maximises the SQuAD-2.0 objective on calibration
+    data: an unanswerable question scores 1 if flagged; an answerable one scores its token-F1 if not flagged."""
+    d, f, u = np.asarray(scores, float), np.asarray(answer_scores, float), np.asarray(unans, bool)
+    cuts = np.unique(d)
+    grid = np.concatenate([[cuts[0] - 1], (cuts[:-1] + cuts[1:]) / 2, [cuts[-1] + 1]])
+    value = np.array([np.where(d > t, u, np.where(u, 0.0, f)).mean() for t in grid])
+    best = np.flatnonzero(np.isclose(value, value.max()))
+    return float(grid[best[len(best) // 2]])                   # middle of the best ties: least brittle
 
 # %% [common] Console and plotting helpers
 COL = {"blue": "#257de0", "orange": "#f47230", "aqua": "#00b894",
@@ -799,7 +890,7 @@ def expect(condition: bool, label: str) -> None:
     print(f"  PASS  {label}")
 
 # %% [markdown]
-# # 2. Pipeline A: extractive QA (Developer 1)
+# # 2. Part A, Pipeline A: extractive QA (Developer 1)
 # Long articles are read in overlapping windows (384 tokens, stride 128). Every valid start/end pair is scored, duplicates are merged, and "no answer" competes with the spans for probability. The no-answer threshold and the temperature are fitted on separate train-split questions.
 
 # %% [dev1] Decoding: from start/end logits to ranked spans
@@ -828,11 +919,33 @@ def decode_window(start: np.ndarray, end: np.ndarray, offsets: Sequence[Tuple[in
     return spans
 
 
+def whole_words(text: str, s: int, e: int) -> Tuple[int, int]:
+    """Widen a span that starts or ends inside a word ("ers Association") or a number ("200" in "1,200").
+    Needed because RoBERTa scores sub-word pieces, not words."""
+    def joined(i: int) -> bool:                                # is there no word border between text[i - 1] and text[i]?
+        if not 0 < i < len(text):
+            return False
+        a, b = text[i - 1], text[i]
+        if a.isalnum() and b.isalnum():
+            return True
+        return (a in ",." and b.isdigit() and i > 1 and text[i - 2].isdigit()) or (
+            b in ",." and a.isdigit() and i + 1 < len(text) and text[i + 1].isdigit())
+    while joined(s):
+        s -= 1
+    while joined(e):
+        e += 1
+    return s, e
+
+
 def merge_spans(context: str, spans: Iterable[Tuple[float, int, int]], keep: int = 50) -> List[Dict[str, Any]]:
     """Pool spans from all windows. The same answer text found twice (overlapping windows, or the name
-    repeated in the article) is one candidate with its best score, so Top-K holds K different answers."""
+    repeated in the article) is one candidate with its best score, so Top-K holds K different answers.
+    Spans are widened to whole words first, so "Bank" cut out of "Bankers" cannot take a place of its own."""
     out, seen = [], set()
     for score, s, e in sorted(spans, key=lambda x: -x[0]):
+        raw = context[s:e]
+        s, e = s + len(raw) - len(raw.lstrip()), e - (len(raw) - len(raw.rstrip()))
+        s, e = whole_words(context, s, e) if s < e else (s, e)
         text = context[s:e]
         s, text = s + len(text) - len(text.lstrip()), text.strip()
         key = normalize_answer(text)
@@ -909,17 +1022,6 @@ def rank_candidates(pool: Dict[str, Any], tau: float, temperature: float, k: int
     }
 
 
-def fit_threshold(diffs: Sequence[float], span_scores: Sequence[float], unans: Sequence[bool]) -> float:
-    """tau maximising the SQuAD-2.0 objective on calibration data: an unanswerable question scores 1 if
-    flagged; an answerable one scores its token-F1 if not flagged. diffs = null - best_span."""
-    d, f, u = np.asarray(diffs, float), np.asarray(span_scores, float), np.asarray(unans, bool)
-    cuts = np.unique(d)
-    grid = np.concatenate([[cuts[0] - 1], (cuts[:-1] + cuts[1:]) / 2, [cuts[-1] + 1]])
-    value = np.array([np.where(d > t, u, np.where(u, 0.0, f)).mean() for t in grid])
-    best = np.flatnonzero(np.isclose(value, value.max()))
-    return float(grid[best[len(best) // 2]])                   # middle of the best ties: least brittle
-
-
 def fit_temperature(pools: List[Dict[str, Any]], correct: Callable[[int, Dict[str, Any]], bool], tau: float) -> float:
     """One-parameter temperature scaling: minimise the log-loss of 'the top option is correct'."""
     ok = None
@@ -948,7 +1050,7 @@ def score_dataset(cfg: Config, data: Dict[str, Any], label: str, qa_box: Dict[st
         return {**pool, "seconds": round(time.time() - t0, 3)}
 
     setting = (cfg.qa_model, cfg.max_length, cfg.doc_stride, cfg.max_answer_tokens)
-    return [cache.get_or_compute(fingerprint("A1", setting, ex["question"], ex["context"]), lambda ex=ex: compute(ex))
+    return [cache.get_or_compute(fingerprint("A2", setting, ex["question"], ex["context"]), lambda ex=ex: compute(ex))
             for ex in tqdm(data["examples"], desc=f"Pipeline A ({label})")]
 
 
@@ -1033,6 +1135,9 @@ def self_test_dev1() -> None:
     expect(decode_window(s, e, off, ctx, 1)[0] == (7.0, 4, 9), "maximum answer length is enforced")
     merged = merge_spans("The Obama and Obama", [(3., 0, 9), (5., 14, 19), (1., 10, 13)])
     expect([m["text"] for m in merged] == ["Obama", "and"], "repeated answers merge into the best-scoring one")
+    say = "The Teachers Association paid 1,200 dollars."
+    expect([m["text"] for m in merge_spans(say, [(3., 8, 24), (2., 32, 35)])] == ["Teachers Association", "1,200"],
+           "spans that start inside a word or number are widened")
     pool = {"null_logit": 4.0, "spans": [{"text": "x", "start": 0, "end": 1, "logit": 5.0},
                                          {"text": "y", "start": 2, "end": 3, "logit": 2.0}]}
     a, b = rank_candidates(pool, 0.0, 2.0, 10), rank_candidates(pool, -2.0, 2.0, 10)
@@ -1049,7 +1154,7 @@ cfg = Config()
 pipeline_a = run_dev1(cfg)
 
 # %% [markdown]
-# # 3. Evaluating Pipeline A (Developer 2)
+# # 3. Part A, evaluating Pipeline A (Developer 2)
 #
 # ## Metric definitions: Pipeline A
 #
@@ -1059,7 +1164,7 @@ pipeline_a = run_dev1(cfg)
 #
 # $$F_1(c, g) = \frac{2PR}{P+R}, \quad P = \frac{|c \cap g|}{|c|}, \quad R = \frac{|c \cap g|}{|g|}, \qquad \text{correct if } F_1 \ge 0.5 \text{ (main) or } c = g \text{ (exact match)}$$
 #
-# Annotator spans that match each other under the same rule are merged into one relevant answer.
+# Only answers that at least two people agree on count as correct (the consensus, a span confirmed by a validator, or the same span from two crowdworkers). Spans that match each other under the rule above are merged into one relevant answer. The results table also shows the scores when every raw crowd answer counts.
 #
 # **Recall@K.** QA and information retrieval use two versions. We report the first and store both:
 #
@@ -1169,14 +1274,14 @@ def evaluate_rankings(queries: List[Dict[str, Any]], mode: str, k_max: int = 10,
 
 
 def build_queries(preds: List[Dict[str, Any]], examples: Dict[str, Dict[str, Any]], include_unanswerable: bool,
-                  consensus_only: bool = False) -> List[Dict[str, Any]]:
+                  which_golds: str = "confirmed") -> List[Dict[str, Any]]:
     """include_unanswerable=False: answerable questions, spans only (the standard setting).
     include_unanswerable=True : all questions; NO_ANSWER joins the list at its own rank and is the single
     correct item for an unanswerable question, so abstaining is scored by the same three metrics."""
     out = []
     for p in preds:
         cands = [c["text"] for c in p["candidates"]]
-        golds = gold_texts(examples[p["id"]], consensus_only)
+        golds = gold_texts(examples[p["id"]], which_golds)
         if include_unanswerable:
             cands.insert(min(p["no_answer"]["rank_among_options"] - 1, len(cands)), NO_ANSWER)
             if p["no_answer"]["rank_among_options"] > len(p["candidates"]) + 1:
@@ -1200,40 +1305,57 @@ def reliability(conf: Sequence[float], correct: Sequence[bool], bins: int = 5) -
 
 def diminishing_returns(recall: Sequence[float], epsilon: float = 0.02) -> Dict[str, Any]:
     """Two independent cut-off rules.
-    K_gain: smallest K after which every further candidate adds less than epsilon.
+    K_gain: smallest K after which the remaining candidates add, on average, less than epsilon recall each. The
+            average is used because a single gain is only a few questions: one lucky hit at rank 10 must not move K.
     K_95  : smallest K that reaches 95% of Recall@10."""
     r = np.asarray(recall)
-    gains = np.diff(r, prepend=0.0)
-    k_gain = next(k for k in range(1, len(r) + 1) if np.all(gains[k:] < epsilon))
+    last = len(r)
+    k_gain = next((k for k in range(1, last) if (r[-1] - r[k - 1]) / (last - k) < epsilon - 1e-9), last)
     k_95 = int(np.argmax(r >= 0.95 * r[-1] - 1e-12)) + 1
-    return {"marginal_gain": gains.tolist(), "epsilon": epsilon, "k_gain": k_gain, "k_95": k_95,
+    return {"marginal_gain": np.diff(r, prepend=0.0).tolist(), "epsilon": epsilon, "k_gain": k_gain, "k_95": k_95,
+            "mean_later_gain": float((r[-1] - r[k_gain - 1]) / (last - k_gain)) if k_gain < last else None,
             "recall_at_k_gain": float(r[k_gain - 1]), "share_of_recall10": float(r[k_gain - 1] / r[-1]) if r[-1] else 0.0}
 
 
-def isolate_discrepancies(preds: Dict[str, Dict[str, Any]], ev: Dict[str, Any]) -> Dict[str, Any]:
+def k_gain_range(hits: np.ndarray, n_boot: int = 1000, seed: int = 42) -> Tuple[int, int]:
+    """95% bootstrap range of K_gain: how much the cut-off moves if other questions had been drawn."""
+    rng, n = np.random.default_rng(seed), len(hits)
+    ks = [diminishing_returns(hits[rng.integers(0, n, n)].mean(axis=0))["k_gain"] for _ in range(n_boot)]
+    return int(np.percentile(ks, 2.5)), int(np.percentile(ks, 97.5))
+
+
+def isolate_discrepancies(preds: Dict[str, Dict[str, Any]], ev: Dict[str, Any], contexts: Dict[str, str]) -> Dict[str, Any]:
     """Cases with low Recall@1 but high reciprocal rank. Two situations can produce this:
 
     near_miss : Recall@1 = 0 and the first correct span is at rank 2 or 3, so RR = 0.50 or 0.33.
                 For one question with Recall@1 = 0, RR cannot exceed 1/2, so this is as high as it gets.
+                Questions whose final output was "no answer" are listed apart (near_miss_flagged): there the
+                user never saw the rank-1 span, and its confidence is low because "no answer" took the probability.
     partial   : RR = 1 but set-Recall@1 < 1, because annotators gave several different answers and one
                 candidate cannot cover them all."""
-    near, partial = [], []
+    def around(text: str, c: Dict[str, Any], width: int = 110) -> str:
+        before, after = text[max(0, c["start"] - width):c["start"]], text[c["end"]:c["end"] + width]
+        return " ".join(f"...{before}[[{c['text']}]]{after}...".split())
+
+    near, flagged, partial = [], [], []
     for row in ev["per_query"]:
         p = preds[row["id"]]
         c = p["candidates"]
         if row["first_rank"] in (2, 3):
             top, first = c[0], c[row["first_rank"] - 1]
             overlap = top["start"] < first["end"] and first["start"] < top["end"]
-            near.append({"id": row["id"], "question": p["question"], "golds": p["gold_answers"], "top1": top["text"],
-                         "top1_confidence": top["confidence"], "correct": first["text"], "correct_rank": row["first_rank"],
-                         "correct_confidence": first["confidence"], "rr": row["rr"],
-                         "ratio": first["confidence"] / max(top["confidence"], 1e-12),
-                         "cause": "boundary" if overlap else "distractor"})
+            (flagged if p["no_answer"]["flag"] else near).append({
+                "id": row["id"], "question": p["question"], "golds": p["gold_answers"], "final_output": p["final_answer"],
+                "top1": top["text"], "top1_confidence": top["confidence"], "correct": first["text"], "correct_rank": row["first_rank"],
+                "correct_confidence": first["confidence"], "no_answer_confidence": p["no_answer"]["confidence"], "rr": row["rr"],
+                "ratio": first["confidence"] / max(top["confidence"], 1e-12), "cause": "boundary" if overlap else "distractor",
+                "top1_in_article": around(contexts[row["id"]], top), "correct_in_article": around(contexts[row["id"]], first)})
         elif row["rr"] == 1.0 and row["set_recall"][0] < 1.0:
             partial.append({"id": row["id"], "question": p["question"], "golds": p["gold_answers"], "top1": c[0]["text"],
                             "set_recall_at_1": row["set_recall"][0], "rr": 1.0, "n_relevant": row["n_relevant"]})
-    near.sort(key=lambda x: -x["ratio"])
-    return {"near_miss": near, "partial": partial}
+    for group in (near, flagged):
+        group.sort(key=lambda x: -x["ratio"])
+    return {"near_miss": near, "near_miss_flagged": flagged, "partial": partial}
 
 # %% [dev2] Plots
 def plot_recall(cfg: Config, f1: Dict[str, Any], em: Dict[str, Any], dr: Dict[str, Any]) -> None:
@@ -1249,7 +1371,10 @@ def plot_recall(cfg: Config, f1: Dict[str, Any], em: Dict[str, Any], dr: Dict[st
         ax.annotate(f"{y:.2f}" if i == 0 else f"+{g:.3f}", (x, y), xytext=(0, 10), textcoords="offset points",
                     ha="center", fontsize=9, color=COL["ink"], bbox={"fc": "white", "ec": "none", "pad": 0.6, "alpha": 0.85})
     ax.axvline(dr["k_gain"], color=COL["muted"], ls="--", lw=1)
-    ax.text(dr["k_gain"] + 0.08, 0.03, f"K* = {dr['k_gain']}: every later gain < {dr['epsilon']:.2f}", color=COL["muted"], fontsize=10)
+    left = dr["k_gain"] > 6                                    # keep the label inside the plot
+    note = "no flattening within the top 10" if dr["k_gain"] == len(k) else f"later candidates add < {dr['epsilon']:.2f} each on average"
+    ax.text(dr["k_gain"] + (-0.08 if left else 0.08), 0.03, f"K* = {dr['k_gain']}: {note}", color=COL["muted"], fontsize=10,
+            ha="right" if left else "left")
     ax.set(xlabel="K (number of ranked candidates)", ylabel="Recall@K", xticks=k, ylim=(0, 1.05), xlim=(0.6, len(k) + 0.4))
     ax.set_title(f"Pipeline A: Recall@K on {f1['n']} answerable questions\n", pad=2)
     ax.text(0, 1.015, "Labels above the blue line: marginal gain ΔRecall@K", transform=ax.transAxes, color=COL["muted"], fontsize=10)
@@ -1285,24 +1410,36 @@ def plot_diagnostics(cfg: Config, rel_cal: Dict[str, Any], rel_raw: Dict[str, An
     finish_figure(fig, cfg.path("fig_diagnostics_a.png"))
 
 # %% [dev2] Written analysis, generated from the measured values
+MAIN, RAW_GOLDS = "Answerable | token-F1 | confirmed answers (main)", "Answerable | token-F1 | all raw crowd answers"
+ECE_MEANINGFUL = 0.01                            # smaller changes in calibration error are reported as "no difference"
+
+
 def write_analysis_a(cfg: Config, m: Dict[str, Any], cases: Dict[str, Any], f1: Dict[str, Any], em: Dict[str, Any]) -> str:
     dr, n = m["diminishing_returns"], f1["n"]
-    near, part, conf = cases["near_miss"], cases["partial"], m["confidence_by_outcome"]
+    near, flagged, part, conf = cases["near_miss"], cases["near_miss_flagged"], cases["partial"], m["confidence_by_outcome"]
+    raw, main = m["settings"][RAW_GOLDS], m["settings"][MAIN]
     r = f1["recall_at_k"]
     boundary = sum(c["cause"] == "boundary" for c in near)
     em_near = sum(q["rr"] == 1.0 and e["rr"] < 1.0 for q, e in zip(f1["per_query"], em["per_query"]))
     late = r[-1] - dr["recall_at_k_gain"]
+    lo, hi = m["k_gain_range"]
+    if dr["k_gain"] == len(r):
+        cutoff = [f"**No cut-off within the top {len(r)}.** The last candidate still adds at least {dr['epsilon']:.2f} recall, so the curve has not flattened "
+                  f"and K* = {len(r)} is only the end of the list. 95% of Recall@{len(r)} is reached at K = {dr['k_95']}.\n"]
+    else:
+        cutoff = [f"**Cut-off: K = {dr['k_gain']}** (95% bootstrap range {lo} to {hi}). After it, the remaining candidates add only {dr['mean_later_gain']:.3f} recall each "
+                  f"on average, below our limit of {dr['epsilon']:.2f}. The average is used because one gain in the table is only a few questions. At this point "
+                  f"Recall@K is {dr['recall_at_k_gain']:.3f}, which is {100 * dr['share_of_recall10']:.0f}% of Recall@10 ({r[-1]:.3f}). "
+                  f"The second rule, 95% of Recall@10, gives K = {dr['k_95']}. "
+                  + ("The two rules agree.\n" if dr["k_gain"] == dr["k_95"] else "The rules differ, so treat the cut-off as a range rather than one exact value.\n"),
+                  f"- Going from K = {dr['k_gain']} to K = {len(r)} adds {late:.3f} recall, or {round(late * n)} of {n} questions, "
+                  f"for {len(r) - dr['k_gain']} more candidates per question that a user or a re-ranker has to read."]
     L = [f"## Critical Analysis 1: diminishing returns\n",
          f"*{n} answerable questions, token-F1 ≥ {cfg.match_f1}. One question is worth {1 / n:.4f} of recall.*\n",
          "| K | " + " | ".join(str(i) for i in range(1, len(r) + 1)) + " |", "|---" * (len(r) + 1) + "|",
          "| Recall@K | " + " | ".join(f"{x:.3f}" for x in r) + " |",
          "| Gain | " + " | ".join(f"+{x:.3f}" for x in dr["marginal_gain"]) + " |\n",
-         f"**Cut-off: K = {dr['k_gain']}.** After it, every extra candidate adds less than {dr['epsilon']:.2f} recall. At this point "
-         f"Recall@K is {dr['recall_at_k_gain']:.3f}, which is {100 * dr['share_of_recall10']:.0f}% of Recall@10 ({r[-1]:.3f}). "
-         f"The second rule, 95% of Recall@10, gives K = {dr['k_95']}. "
-         + ("The two rules agree.\n" if dr["k_gain"] == dr["k_95"] else "The rules differ, so treat the cut-off as a range rather than one exact value.\n"),
-         f"- Going from K = {dr['k_gain']} to K = 10 adds {late:.3f} recall, or {round(late * n)} of {n} questions, "
-         f"for {10 - dr['k_gain']} more candidates per question that a user or a re-ranker has to read.",
+         *cutoff,
          f"- On average, {100 * m['overlap_share_top10']:.0f}% of the candidates at ranks 2-10 overlap the rank-1 span in the article. "
          "Those are new boundaries for the same guess, not new guesses, which is one reason the curve flattens.",
          f"- {sum(q['first_rank'] is None for q in f1['per_query'])} questions have no correct span in the top 10. A larger K within "
@@ -1311,16 +1448,30 @@ def write_analysis_a(cfg: Config, m: Dict[str, Any], cases: Dict[str, Any], f1: 
          f"**Overall:** Recall@1 = {r[0]:.3f}, MRR = {f1['mrr']:.3f}. The gap is exactly Σ(k≥2) ΔRecall@k / k = "
          f"{f1['mrr'] - r[0]:.3f}: it is made only of questions whose correct span is ranked second or lower.\n",
          "**A limit worth stating:** for a single question with Recall@1 = 0, the reciprocal rank is at most 1/2. "
-         "\"High MRR\" at question level therefore means RR = 0.50 or 0.33 (correct span at rank 2 or 3).\n"]
+         "\"High MRR\" at question level therefore means RR = 0.50 or 0.33 (correct span at rank 2 or 3).\n",
+         f"**Which answers count as correct?** The main results accept only answers that at least two people agree on. If every span marked by a "
+         f"single crowdworker also counts (including fragments such as \"He\"), Recall@1 changes from {main['recall_at_k'][0]:.3f} to {raw['recall_at_k'][0]:.3f} "
+         f"and MAP from {main['map']:.3f} to {raw['map']:.3f}. More accepted answers make a hit easier, which raises Recall@K and MRR, but MAP "
+         f"then expects the system to find all of them: {m['golds_per_question']['all']:.2f} distinct answers per question instead of {m['golds_per_question']['confirmed']:.2f}.\n"]
     if near:
-        L += [f"**Near misses: {len(near)} of {n} questions.** {boundary} are *boundary* cases (the rank-1 span overlaps the correct one) "
+        L += [f"**Near misses: {len(near)} of {n} questions** (the system gave the rank-1 span as its answer). {boundary} are *boundary* cases (the rank-1 span overlaps the correct one) "
               f"and {len(near) - boundary} are *distractor* cases (a different place in the article).\n",
               "| Question | Rank-1 output (conf.) | First correct span (rank, conf.) | RR | Cause |", "|---|---|---|---|---|"]
         L += [f"| {cell(c['question'], 60)} | {cell(c['top1'], 45)} ({c['top1_confidence']:.3f}) | {cell(c['correct'], 45)} "
               f"(#{c['correct_rank']}, {c['correct_confidence']:.3f}) | {c['rr']:.2f} | {c['cause']} |" for c in near[:8]]
+        L += ["", "**The same cases in the article** (the span is in [[double brackets]]; use these for your own explanation):\n"]
+        for c in near[:4]:
+            L += [f"- *{cell(c['question'], 120)}*", f"  - rank 1, wrong: {cell(c['top1_in_article'], 330)}",
+                  f"  - rank {c['correct_rank']}, correct: {cell(c['correct_in_article'], 330)}"]
         L.append("")
     else:
-        L.append("**Near misses: none in this sample** (no question has its first correct span at rank 2 or 3).\n")
+        L.append("**Near misses: none in this sample** (no answered question has its first correct span at rank 2 or 3).\n")
+    if flagged:
+        L += [f"**Listed apart: {len(flagged)} more questions with the correct span at rank 2 or 3, where the final output was \"no answer\".** "
+              "Their span confidences are close to zero because \"no answer\" took almost all the probability. The mistake is the abstention, not the order of the spans.\n",
+              "| Question | Final output (conf.) | Rank-1 span | First correct span (rank) |", "|---|---|---|---|"]
+        L += [f"| {cell(c['question'], 60)} | no answer ({c['no_answer_confidence']:.3f}) | {cell(c['top1'], 45)} | {cell(c['correct'], 45)} (#{c['correct_rank']}) |" for c in flagged[:5]]
+        L.append("")
     if part:
         L += [f"**Partial coverage: {len(part)} questions** have RR = 1 but set-Recall@1 < 1. The top span is right, but annotators "
               "marked several different answers and one span cannot cover them all. This is a property of the labels, not a model error.\n",
@@ -1332,7 +1483,7 @@ def write_analysis_a(cfg: Config, m: Dict[str, Any], cases: Dict[str, Any], f1: 
                  "and AP with one relevant item is 1/rank, the same as RR. The two separate only when annotators gave different answers; "
                  f"under exact match, where every variant counts separately, MRR = {em['mrr']:.3f} and MAP = {em['map']:.3f}.\n")
     L += ["**What this says about confidence calibration**\n",
-          "| Outcome (answerable questions) | Questions | Mean rank-1 confidence | Mean ratio conf(rank 2) / conf(rank 1) |", "|---|---|---|---|"]
+          "| Outcome (answerable questions that got an answer) | Questions | Mean rank-1 confidence | Mean ratio conf(rank 2) / conf(rank 1) |", "|---|---|---|---|"]
     L += [f"| {k} | {v['n']} | {v['top1_confidence']:.3f} | {v['ratio_2_to_1']:.2f} |" for k, v in conf.items() if v["n"]]
     a, b = conf["correct at rank 1"], conf["near miss (rank 2-3)"]
     L.append("")
@@ -1344,14 +1495,22 @@ def write_analysis_a(cfg: Config, m: Dict[str, Any], cases: Dict[str, Any], f1: 
         else:
             L.append(f"- In near misses the runner-up is not closer to the winner (ratio {b['ratio_2_to_1']:.2f}, against {a['ratio_2_to_1']:.2f} "
                      "when rank 1 is right). The model gives no warning that it is wrong: overconfidence in the order of its candidates.")
-    better = m["calibration"]["after"]["ece"] < m["calibration"]["before"]["ece"]
+    change = m["calibration"]["after"]["ece"] - m["calibration"]["before"]["ece"]
     L += [f"- ECE over all {m['n_all']} questions is {m['calibration']['before']['ece']:.3f} before and {m['calibration']['after']['ece']:.3f} after "
           f"temperature scaling (T = {m['temperature']:.2f}, fitted on separate train-split questions). "
-          + ("Scaling helped here." if better else "Scaling did not help on this sample, so do not claim that it did.")
+          + (f"The change of {change:+.3f} is negligible: temperature scaling made almost no difference here." if abs(change) < ECE_MEANINGFUL else
+             "Scaling reduced the calibration error." if change < 0 else "Scaling made calibration worse on this sample.")
           + " Temperature changes how confident the model sounds; it never changes the ranking, so Recall@K, MRR and MAP stay the same.",
           f"- Exact match turns {em_near} questions that are right at rank 1 under token-F1 into errors or near misses. Those are boundary "
           "disagreements with the annotator, not comprehension failures.",
           f"- With n = {n}, differences of a few points are within noise: Recall@1 = {m['ci']['recall_at_1']}, MRR = {m['ci']['mrr']}, MAP = {m['ci']['map']} (95% bootstrap intervals).\n"]
+    d = m["no_answer"]
+    L += ["## Limitation: the \"no answer\" flag\n",
+          f"The flag catches {d['flagged_unanswerable']} of {d['n_unanswerable']} unanswerable questions and wrongly flags {d['flagged_answerable']} of {d['n_answerable']} answerable ones. "
+          f"This is not only a matter of the threshold: the score behind it separates the two groups with AUC = {d['auc']:.2f} (0.50 is guessing, 1.00 is perfect), "
+          "so every threshold that catches more unanswerable questions also refuses more answerable ones. The reader learned \"no answer\" from SQuAD 2.0, where unanswerable questions "
+          "were written to look answerable from a short paragraph. In NewsQA they were written by people who had seen only the headline and summary, and the article is many times longer. "
+          "The labels are also debatable in places, because annotators sometimes disagreed about whether the article answers the question.\n"]
     return "\n".join(L)
 
 # %% [dev2] Run the evaluation
@@ -1365,16 +1524,21 @@ def run_dev2(cfg: Config) -> Dict[str, Any]:
 
     table = {}
     print(f"{'Setting':<52}{'n':>4}{'R@1':>8}{'R@3':>8}{'R@5':>8}{'R@10':>8}{'MRR':>8}{'MAP':>8}")
-    for name, mode, unans, consensus in [
-            ("Answerable | token-F1 | all annotators (main)", "f1", False, False),
-            ("Answerable | exact match | all annotators", "em", False, False),
-            ("Answerable | token-F1 | consensus span only", "f1", False, True),
-            ("All questions, NO_ANSWER as an option | token-F1", "f1", True, False)]:
-        ev = evaluate_rankings(build_queries(A["results"], examples, unans, consensus), mode, cfg.top_k, cfg.match_f1)
+    for name, mode, unans, golds in [
+            (MAIN, "f1", False, "confirmed"),
+            ("Answerable | exact match | confirmed answers", "em", False, "confirmed"),
+            (RAW_GOLDS, "f1", False, "all"),
+            ("Answerable | token-F1 | consensus answer only", "f1", False, "consensus"),
+            ("All questions, NO_ANSWER as an option | token-F1", "f1", True, "confirmed")]:
+        ev = evaluate_rankings(build_queries(A["results"], examples, unans, golds), mode, cfg.top_k, cfg.match_f1)
         table[name] = ev
         r = ev["recall_at_k"]
         print(f"{name:<52}{ev['n']:>4}{r[0]:>8.3f}{r[2]:>8.3f}{r[4]:>8.3f}{r[9]:>8.3f}{ev['mrr']:>8.3f}{ev['map']:>8.3f}")
     f1, em = list(table.values())[0], list(table.values())[1]
+    golds_per_q = {w: float(np.mean([len(group_golds(gold_texts(e, w), "f1", cfg.match_f1)) for e in data["examples"] if not e["is_unanswerable"]]))
+                   for w in ("confirmed", "all")}
+    print("Confirmed = at least two people agree on the span. Raw crowd answers include fragments that one person marked, which raises\n"
+          f"Recall and lowers MAP ({golds_per_q['all']:.2f} distinct answers to find per question instead of {golds_per_q['confirmed']:.2f}).")
     print("\nRecall@K (main setting), K = 1..10:\n  any-correct :", " ".join(f"{x:.3f}" for x in f1["recall_at_k"]),
           "\n  set-recall  :", " ".join(f"{x:.3f}" for x in f1["set_recall_at_k"]))
 
@@ -1391,23 +1555,31 @@ def run_dev2(cfg: Config) -> Dict[str, Any]:
     groups = {"correct at rank 1": lambda r: r == 1, "near miss (rank 2-3)": lambda r: r in (2, 3),
               "correct at rank 4-10": lambda r: r is not None and r > 3, "not in the top 10": lambda r: r is None}
     by_outcome = {}
-    for name, test in groups.items():
-        sel = [preds[q["id"]]["candidates"] for q in f1["per_query"] if test(q["first_rank"]) and len(preds[q["id"]]["candidates"]) > 1]
+    for name, test in groups.items():                            # only questions that got an answer: see near_miss_flagged
+        sel = [preds[q["id"]]["candidates"] for q in f1["per_query"] if test(q["first_rank"]) and not preds[q["id"]]["no_answer"]["flag"]
+               and len(preds[q["id"]]["candidates"]) > 1]
         by_outcome[name] = {"n": len(sel), "top1_confidence": float(np.mean([c[0]["confidence"] for c in sel])) if sel else None,
                             "ratio_2_to_1": float(np.mean([np.exp((c[1]["logit"] - c[0]["logit"]) / A["metadata"]["temperature"]) for c in sel])) if sel else None}
     overlaps = [np.mean([c["start"] < cs[0]["end"] and cs[0]["start"] < c["end"] for c in cs[1:]])
                 for cs in (p["candidates"] for p in A["results"] if not p["is_unanswerable"]) if len(cs) > 1]
 
-    cases = isolate_discrepancies(preds, f1)
+    flags = {u: [p["no_answer"]["flag"] for p in A["results"] if p["is_unanswerable"] == u] for u in (True, False)}
+    no_answer = {"flagged_unanswerable": sum(flags[True]), "n_unanswerable": len(flags[True]), "flagged_answerable": sum(flags[False]), "n_answerable": len(flags[False]),
+                 "auc": auc([1e3 if p["no_answer"]["null_minus_best"] is None else p["no_answer"]["null_minus_best"] for p in A["results"]], [p["is_unanswerable"] for p in A["results"]])}
+    print(f"\nNo-answer flag: {no_answer['flagged_unanswerable']} of {no_answer['n_unanswerable']} unanswerable flagged, {no_answer['flagged_answerable']} of "
+          f"{no_answer['n_answerable']} answerable wrongly flagged, AUC of the score = {no_answer['auc']:.3f}")
+    cases = isolate_discrepancies(preds, f1, {i: e["context"] for i, e in examples.items()})
     metrics = {"dataset_id": A["metadata"]["dataset_id"], "n_all": len(A["results"]), "temperature": A["metadata"]["temperature"],
                "settings": {k: {kk: vv for kk, vv in v.items() if kk != "per_query"} for k, v in table.items()},
                "ci": {"recall_at_1": fmt_ci([q["hit"][0] for q in f1["per_query"]]), "mrr": fmt_ci([q["rr"] for q in f1["per_query"]]),
                       "map": fmt_ci([q["ap"] for q in f1["per_query"]])},
-               "diminishing_returns": diminishing_returns(f1["recall_at_k"]), "calibration": {"before": before, "after": after},
+               "golds_per_question": golds_per_q, "no_answer": no_answer,
+               "diminishing_returns": diminishing_returns(f1["recall_at_k"]),
+               "k_gain_range": k_gain_range(np.array([q["hit"] for q in f1["per_query"]])), "calibration": {"before": before, "after": after},
                "confidence_by_outcome": by_outcome, "overlap_share_top10": float(np.mean(overlaps)),
                "discrepancy_cases": cases, "per_query": f1["per_query"]}
     print(f"\nMRR = {metrics['ci']['mrr']}   MAP = {metrics['ci']['map']}   (95% bootstrap intervals)")
-    print(f"Near-miss cases: {len(cases['near_miss'])}   Partial-coverage cases: {len(cases['partial'])}")
+    print(f"Near-miss cases: {len(cases['near_miss'])} answered, {len(cases['near_miss_flagged'])} flagged as 'no answer'   Partial-coverage cases: {len(cases['partial'])}")
     save_json(metrics, cfg.path("metrics_a.json"))
     plot_recall(cfg, f1, em, metrics["diminishing_returns"])
     plot_diagnostics(cfg, after, before, f1)
@@ -1436,6 +1608,9 @@ def self_test_dev2() -> None:
     h = np.array(ev["recall_at_k"])
     expect(abs(ev["mrr"] - (np.diff(h, prepend=0) / np.arange(1, 11)).sum()) < 1e-12, "identity: MRR = sum over k of gain(k) / k")
     expect(diminishing_returns([.5, .6, .605, .61])["k_gain"] == 2, "diminishing-returns cut-off")
+    two = np.cumsum([50, 5, 3, 1, 0, 1, 0, 2, 2, 2]) / 75          # ranks 8-10 each add 2 of 75 questions
+    expect(diminishing_returns(two)["k_gain"] == 2, "gains of one or two questions do not move the cut-off")
+    expect(diminishing_returns(np.arange(1, 11) / 10)["k_gain"] == 10, "a curve that never flattens has no earlier cut-off")
     expect(abs(reliability([.9, .9, .1, .1], [1, 1, 0, 0])["ece"] - 0.1) < 1e-9, "ECE by hand = 0.1")
 
 # %% RUN: Recall@K, MRR, MAP, plots, Critical Analyses 1 and 2
@@ -1451,8 +1626,10 @@ metrics_a = run_dev2(cfg)
 # - **What the confidence values tell a user:**
 
 # %% [markdown]
-# # 4. Pipeline B: generative QA with retrieval (Developer 3)
-# Article → sentence-aware overlapping chunks → MiniLM embeddings → cosine Top-4 → grounded prompt → local LLM → answer or `Unanswerable`.
+# # 4. Part B, Pipeline B: generative QA with retrieval (Developer 3)
+# Article → sentence-aware overlapping chunks → MiniLM embeddings → cosine Top-4 → grounded prompt → local LLM → answer or `Unanswerable` → second check.
+#
+# Small LLMs rarely refuse by themselves. A second request therefore asks only whether the passages state the answer, and reads the probability of "No". Above a limit, fitted per model on train-split questions, the answer is replaced by `Unanswerable`.
 
 # %% [dev3] Sentence-aware overlapping chunks
 SENT_END = re.compile(r"(?<=[.!?])[\"'”’)]*\s+(?=[\"'“‘(]?[A-Z0-9])|\n{2,}")
@@ -1550,7 +1727,7 @@ def gold_is_retrieved(ex: Dict[str, Any], hits: List[Dict[str, Any]]) -> Optiona
     if ex["is_unanswerable"]:
         return None
     return any(h["story_id"] == ex["story_id"] and h["start"] <= a["start"] and a["end"] <= h["end"]
-               for h in hits for a in ex["all_valid_answers"])
+               for h in hits for a in gold_spans(ex))
 
 
 def retrieval_report(ex: List[Dict[str, Any]], index: DenseIndex, qvecs: np.ndarray, ks: Sequence[int] = (1, 2, 3, 4, 5, 8)) -> Dict[str, Any]:
@@ -1571,11 +1748,20 @@ Rules:
 4. Do not repeat the question, explain your reasoning, or mention the passages."""
 
 
-def build_rag_prompt(question: str, hits: List[Dict[str, Any]]) -> str:
+def build_context(hits: List[Dict[str, Any]]) -> str:
     # Passages from one article are put back into reading order, which helps the LLM resolve "he" or "there".
     ordered = sorted(hits, key=lambda h: (h["story_id"], h["start"]))
-    context = "\n\n".join(f"[{i}] {h['text']}" for i, h in enumerate(ordered, 1))
-    return f"Context passages:\n{context}\n\nQuestion: {question}\nAnswer (or Unanswerable):"
+    return "Context passages:\n" + "\n\n".join(f"[{i}] {h['text']}" for i, h in enumerate(ordered, 1))
+
+
+def build_rag_prompt(question: str, hits: List[Dict[str, Any]]) -> str:
+    return f"{build_context(hits)}\n\nQuestion: {question}\nAnswer (or Unanswerable):"
+
+
+def build_check_prompt(question: str, hits: List[Dict[str, Any]]) -> str:
+    """The second check. It starts with the same text as the answer prompt, so Ollama reuses what it has already
+    read and the check costs little. It does not show the answer: an LLM tends to defend what it just wrote."""
+    return f"{build_context(hits)}\n\nQuestion: {question}\nIs the answer to this question stated in the passages? Reply with one word: Yes or No."
 
 
 SOFT_REFUSAL = re.compile(
@@ -1594,6 +1780,34 @@ def parse_answer(raw: str) -> Dict[str, Any]:
         return {"answer": "Unanswerable", "is_unanswerable_flag": True, "flag_type": "paraphrased"}
     return {"answer": text, "is_unanswerable_flag": False, "flag_type": None}
 
+# %% [dev3] Second check: is the answer stated in the passages at all?
+def generate(cfg: Config, llm: OllamaClient, cache: JsonlCache, question: str, hits: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Two requests per question: the answer, and P("not stated") from the second check."""
+    prompt, check = build_rag_prompt(question, hits), build_check_prompt(question, hits)
+    gen = cache.get_or_compute(fingerprint("B1", llm.model, RAG_SYSTEM, prompt), lambda: llm.chat(RAG_SYSTEM, prompt, max_tokens=96))
+    yes = cache.get_or_compute(fingerprint("C1", llm.model, RAG_SYSTEM, check), lambda: llm.yes_probability(RAG_SYSTEM, check))
+    parsed = parse_answer(gen["text"])
+    return {"raw_response": gen["text"], **parsed, "p_not_stated": 1.0 if parsed["is_unanswerable_flag"] else round(1 - yes["p_yes"], 6),
+            "has_logprobs": yes["has_logprobs"], "seconds": round(gen["seconds"] + yes["seconds"], 2),
+            "prompt_tokens": gen["prompt_tokens"], "output_tokens": gen["output_tokens"]}
+
+
+# An answer is dropped if P(not stated) is above tau. Each LLM has its own scale, so tau was fitted per model on
+# train-split questions (60 for the 8B model, 100 for the 3B): the value that flags most unanswerable questions
+# while at most 10% of the answerable ones are refused.
+CHECK_TAU = {"llama3.1:8b": 0.1, "llama3.2:3b": 0.5}
+
+
+def check_threshold(cfg: Config, model: str) -> float:
+    return cfg.check_tau if cfg.check_tau >= 0 else CHECK_TAU.get(model, 0.5)
+
+
+def apply_check(row: Dict[str, Any], tau: float) -> Dict[str, Any]:
+    """Replace an answer by "Unanswerable" if the check says with more than tau that it is not stated."""
+    if row["is_unanswerable_flag"] or row["p_not_stated"] <= tau:
+        return row
+    return {**row, "answer": "Unanswerable", "is_unanswerable_flag": True, "flag_type": "second check"}
+
 # %% [dev3] Run Pipeline B
 def abstention_scores(flags: Sequence[bool], truth: Sequence[bool]) -> Dict[str, Any]:
     """Unanswerable-question detection as a binary task (positive class = unanswerable)."""
@@ -1611,43 +1825,53 @@ def run_dev3(cfg: Config) -> Dict[str, Any]:
     if cfg.retrieval_scope not in ("article", "corpus"):
         raise ValueError("RETRIEVAL_SCOPE must be 'article' or 'corpus'")
     data = ensure_dataset(cfg)
-    ex = data["examples"]
+    ex = pipeline_b_examples(cfg, data)
+    stories = {e["story_id"] for e in ex}
+    documents = [d for d in data["rag_documents"] if d["story_id"] in stories]
     llm = OllamaClient(cfg.ollama_host, cfg.ollama_model, cfg.ollama_fallback)     # fail early if Ollama is down
     print(f"[rag] generator: {llm.model} via {llm.host}")
     t0 = time.time()
-    index = build_index(cfg, data["rag_documents"])
+    index = build_index(cfg, documents)
     qvecs = embed(cfg, [e["question"] for e in ex])
-    print(f"[rag] {len(data['rag_documents'])} articles -> {len(index.chunks)} chunks, indexed in {time.time() - t0:.1f} s on CPU")
+    print(f"[rag] {len(ex)} of {len(data['examples'])} sample questions, {len(documents)} articles -> {len(index.chunks)} chunks, indexed in {time.time() - t0:.1f} s on CPU")
     report = retrieval_report(ex, index, qvecs)
     print("\nRetrieval check: share of answerable questions whose gold span lies inside a retrieved chunk")
     print("  scope     " + "".join(f"  top-{k:<3}" for k in report["article"]))
     for scope, row in report.items():
         print(f"  {scope:<10}" + "".join(f"  {v:.3f} " if v is not None else "  n/a   " for v in row.values()))
+    k = str(cfg.retrieve_k)
+    if report["article"].get(k) is not None:
+        print(f"  Why 'article' is the default: 'unanswerable' in NewsQA means 'not in THIS article'. The price of the harder setting:\n"
+              f"  the top {k} passages hold the answer for {report['article'][k]:.0%} of questions within the article, and for {report['corpus'][k]:.0%} across all {len(documents)} articles.")
 
     cache = JsonlCache(cfg.path("cache_pipeline_b.jsonl"))
+    tau = check_threshold(cfg, llm.model)
+    print(f"[check] second check on: \"Unanswerable\" if P(not stated) > {tau}")
     results = []
     for e, v in tqdm(list(zip(ex, qvecs)), desc="Pipeline B (generation)"):
         hits = index.search(v, cfg.retrieve_k, e["story_id"] if cfg.retrieval_scope == "article" else None)
-        prompt = build_rag_prompt(e["question"], hits)
-        gen = cache.get_or_compute(fingerprint("B1", llm.model, RAG_SYSTEM, prompt),
-                                   lambda p=prompt: llm.chat(RAG_SYSTEM, p, max_tokens=96))
+        row = generate(cfg, llm, cache, e["question"], hits)
         results.append({"id": e["id"], "question": e["question"], "is_unanswerable": e["is_unanswerable"],
                         "gold_answers": gold_texts(e), "retrieved": hits, "gold_retrieved": gold_is_retrieved(e, hits),
-                        "raw_response": gen["text"], **parse_answer(gen["text"]), "seconds": gen["seconds"],
-                        "prompt_tokens": gen["prompt_tokens"], "output_tokens": gen["output_tokens"]})
+                        **apply_check(row, tau), "flag_without_check": row["is_unanswerable_flag"]})
 
-    det = abstention_scores([r["is_unanswerable_flag"] for r in results], [r["is_unanswerable"] for r in results])
+    truth = [r["is_unanswerable"] for r in results]
+    before = abstention_scores([r["flag_without_check"] for r in results], truth)
+    det = abstention_scores([r["is_unanswerable_flag"] for r in results], truth)
     payload = {"metadata": {"pipeline": "B-rag", "model": llm.model, "embed_model": cfg.embed_model, "dataset_id": dataset_id(data),
                             "source_file": data["metadata"]["source_file"], "retrieval_scope": cfg.retrieval_scope,
                             "retrieve_k": cfg.retrieve_k, "chunk_tokens": cfg.chunk_tokens, "chunk_overlap": cfg.chunk_overlap,
-                            "n_chunks": len(index.chunks), "retrieval_hit_rate": report, "unanswerable_detection": det},
+                            "n_chunks": len(index.chunks), "retrieval_hit_rate": report, "check_tau": tau,
+                            "check_auc": auc([r["p_not_stated"] for r in results], truth), "unanswerable_detection": det,
+                            "unanswerable_detection_without_check": before},
                "results": results}
     save_json(payload, cfg.path("pipeline_b_outputs.json"))
-    show_dev3_cases(results, det)
+    show_dev3_cases(results, det, before)
+    print(f"  the check's P(not stated) separates the two groups with AUC {payload['metadata']['check_auc']:.2f} (0.50 = guessing, 1.00 = perfect)")
     return payload
 
 
-def show_dev3_cases(results: List[Dict[str, Any]], det: Dict[str, Any]) -> None:
+def show_dev3_cases(results: List[Dict[str, Any]], det: Dict[str, Any], before: Dict[str, Any]) -> None:
     kinds = [("ANSWERABLE, answered", lambda r: not r["is_unanswerable"] and not r["is_unanswerable_flag"] and best_over_golds(token_f1, r["answer"], r["gold_answers"]) >= 0.5),
              ("UNANSWERABLE, flagged \"Unanswerable\"", lambda r: r["is_unanswerable"] and r["is_unanswerable_flag"]),
              ("ANSWERABLE, wrongly flagged (failure)", lambda r: not r["is_unanswerable"] and r["is_unanswerable_flag"]),
@@ -1661,14 +1885,16 @@ def show_dev3_cases(results: List[Dict[str, Any]], det: Dict[str, Any]) -> None:
         r = hits[0]
         print(f"  Question           : {r['question']}\n  Retrieved context  :")
         for h in r["retrieved"]:
-            print(wrap(f"[cos {h['score']:.3f}] {h['text']}", indent=6, max_chars=260))
+            print(wrap(f"[cos {h['score']:.3f}] {h['text']}", indent=6, max_chars=10_000))     # in full, so the answer sentence is visible
         print(f"  Ground truth       : {r['gold_answers'] or 'UNANSWERABLE'}")
         print(f"  Gold in context    : {r['gold_retrieved'] if r['gold_retrieved'] is not None else 'n/a'}")
         print(f"  Generated response : {r['raw_response']}")
+        print(f"  P(not stated)      : {r['p_not_stated']:.3f}   (second check)\n  Final output       : {r['answer']}")
         print(f"  Unanswerable flag  : {r['is_unanswerable_flag']}" + (f"  ({r['flag_type']})" if r["flag_type"] else ""))
     print("\nUNANSWERABLE FLAG vs GROUND TRUTH")
     print(f"                        flagged   answered\n  truly unanswerable    {det['tp']:>7}   {det['fn']:>8}\n  truly answerable      {det['fp']:>7}   {det['tn']:>8}")
     print(f"  accuracy {det['accuracy']:.3f} | precision {det['precision']:.3f} | recall {det['recall']:.3f} | F1 {det['f1']:.3f}")
+    print(f"  the LLM alone, without the second check: {before['tp']} of {before['tp'] + before['fn']} unanswerable flagged, {before['fp']} of {before['fp'] + before['tn']} answerable wrongly flagged")
     soft = sum(r["flag_type"] == "paraphrased" for r in results)
     print(f"  refusals not using the exact word: {soft}\n  mean generation time: {np.mean([r['seconds'] for r in results]):.1f} s per question (CPU)")
 
@@ -1688,6 +1914,10 @@ def self_test_dev3() -> None:
     for raw, flag in [("Unanswerable", True), ("**Unanswerable.**", True), ("The passages do not say.", True), ("No information is given.", True),
                       ("Barack Obama", False), ("No", False), ("No one was hurt", False), ("It is not guilty", False)]:
         expect(parse_answer(raw)["is_unanswerable_flag"] == flag, f"parse {raw!r} -> flag={flag}")
+    row = {"answer": "Paris", "is_unanswerable_flag": False, "flag_type": None, "p_not_stated": 0.7}
+    expect(apply_check(row, 0.8) == row and apply_check(row, 0.6)["answer"] == "Unanswerable", "the second check overrides an answer only above tau")
+    expect(build_check_prompt("Q?", [{"story_id": "a", "start": 0, "text": "T"}]).startswith(build_context([{"story_id": "a", "start": 0, "text": "T"}])),
+           "answer and check share the same beginning")
     d = abstention_scores([True, True, False, False], [True, False, True, False])
     expect((d["tp"], d["fp"], d["fn"], d["tn"]) == (1, 1, 1, 1) and d["f1"] == 0.5, "abstention confusion matrix")
 
@@ -1696,9 +1926,15 @@ self_test_dev3()
 pipeline_b = run_dev3(cfg)
 
 # %% [markdown]
-# # 5. Evaluating Pipeline B and comparing the pipelines (Developer 4)
+# # 5. Part B, evaluating Pipeline B and comparing the pipelines (Developer 4)
 #
 # ## Metric definitions: Pipeline B
+#
+# **Second check for unanswerable questions.** Besides writing an answer, the LLM is asked whether the passages state the answer at all. With $p$ the probability of its first word, the system abstains when
+#
+# $$P(\text{not stated}) = \frac{p(\text{No})}{p(\text{Yes}) + p(\text{No})} > \tau_B$$
+#
+# $\tau_B$ depends on the model, because each LLM has its own scale. It was fitted on separate train-split questions: the value that flags most unanswerable questions while at most 10% of the answerable ones are refused. The check is a trade-off, not a free gain: it catches more unanswerable questions and refuses some answerable ones.
 #
 # **Faithfulness.** An LLM judge splits the answer $a$ into atomic claims $S(a)$, then checks each against the retrieved context $X$ only:
 #
@@ -1751,10 +1987,21 @@ VERIFY_SCHEMA = {"type": "object", "required": ["verdicts"], "properties": {"ver
     "properties": {"claim_id": {"type": "integer"}, "evidence": {"type": "string"}, "supported": {"type": "boolean"}}}}}}
 
 
-def clean_claims(claims: Sequence[Any], answer: str) -> List[str]:
+def answer_claim(question: str, answer: str) -> str:
+    """The plainest claim: the question together with the answer. Nothing can get lost in it."""
+    return f"The answer to the question \"{question}\" is: {answer}"
+
+
+def clean_claims(claims: Sequence[Any], question: str, answer: str) -> List[str]:
     """Remove restatements, which small LLMs produce often and which would distort the claim ratio. Claims with the
     same content words are one claim, and a short answer without "and" or a comma can only carry one fact: we keep
-    the claim that contains most of the answer's words ("opened on 4 May 1931", not just "opened")."""
+    the claim that contains most of the answer's words ("opened on 4 May 1931", not just "opened").
+
+    The answer itself must survive: asked where someone got dual nationality, the LLM can turn the answer "Spain"
+    into "He was given dual nationality", and the judge would then check the wrong statement. If the claims lost a
+    short answer, or most of a long one, question plus answer is used as the only claim."""
+    stems = lambda text: {w[:5] for w in content_words(text)}  # noqa: E731
+    target = stems(answer)
     out, seen = [], set()
     for c in claims:
         key = frozenset(content_words(c)) if isinstance(c, str) else frozenset()
@@ -1763,8 +2010,10 @@ def clean_claims(claims: Sequence[Any], answer: str) -> List[str]:
             out.append(c.strip())
     single = len(answer.split()) <= 6 and not re.search(r",|;|\band\b", answer)
     if single and out:
-        target = set(content_words(answer))
-        return [max(out, key=lambda c: len(target & set(content_words(c))))]      # ties: the first one
+        out = [max(out, key=lambda c: len(target & stems(c)))]                   # ties: the first one
+    kept = len(target & set().union(*map(stems, out))) / len(target) if target and out else 0.0
+    if kept < (1.0 if single else 0.5):
+        return [answer_claim(question, answer)]
     return out[:8]
 
 
@@ -1795,9 +2044,7 @@ def judge_context(b: Dict[str, Any]) -> str:
 
 def judge_faithfulness(llm: OllamaClient, question: str, answer: str, context: str) -> Dict[str, Any]:
     got = llm.chat_json(CLAIM_SYSTEM, f"Question: {question}\nAnswer: {answer}", CLAIM_SCHEMA, 256)
-    claims = clean_claims((got or {}).get("claims", []), answer)
-    if not claims:                                                    # always check something: the answer itself
-        claims = [f"The answer to the question \"{question}\" is: {answer}"]
+    claims = clean_claims((got or {}).get("claims", []), question, answer)
     # Double quotes inside the article make small LLMs end a JSON string too early, which cuts the evidence short.
     plain = lambda t: re.sub(r'["“”]', "'", t)  # noqa: E731
     listing = "\n".join(f"{i}. {c}" for i, c in enumerate(claims, 1))
@@ -1812,7 +2059,8 @@ def judge_faithfulness(llm: OllamaClient, question: str, answer: str, context: s
 
 # %% [dev4] Judge 2: Answer Relevance (the context is deliberately not shown)
 RELEVANCE_SYSTEM = """You rate how well an ANSWER addresses a QUESTION. You are NOT told whether the answer is true, and you must not judge truth.
-A short answer such as a name, number or phrase is perfectly good if it is the kind of thing the question asks for.
+A short answer such as a name, number or phrase is perfectly good if it is the kind of thing the question asks for:
+a weekday, date or time for "when", a place for "where", a person or organisation for "who", an amount for "how many".
 
 directness (1-5): 5 = gives exactly the kind of information asked for; 3 = partly or indirectly; 1 = misses the question or only restates it, even if it is fluent.
 conciseness (1-5): 5 = nothing unnecessary; 3 = some padding; 1 = mostly filler or repetition.
@@ -1889,7 +2137,7 @@ def run_probes(cfg: Config, llm: OllamaClient, cache: JsonlCache) -> Dict[str, A
     print(f"\nJudge check on 11 invented cases with known answers (judge: {llm.model})")
     good, cos = 0, {"good": [], "bad": []}
     for q, a, label in PROBES_FAITH:
-        r = cache.get_or_compute(fingerprint("F3", llm.model, CLAIM_SYSTEM, VERIFY_SYSTEM, q, a, PROBE_CONTEXT),
+        r = cache.get_or_compute(fingerprint("F4", llm.model, CLAIM_SYSTEM, VERIFY_SYSTEM, q, a, PROBE_CONTEXT),
                                  lambda q=q, a=a: judge_faithfulness(llm, q, a, PROBE_CONTEXT))
         ok = r["faithfulness"] is not None and (r["faithfulness"] >= 0.75 if label else r["faithfulness"] <= 0.25)
         good += ok
@@ -2091,8 +2339,10 @@ def run_dev4(cfg: Config) -> Dict[str, Any]:
     Bj = load_json(cfg.path("pipeline_b_outputs.json"), "dev3_rag_qa_ollama.py")
     check_same_dataset(Aj, data, "pipeline_a_outputs.json")
     check_same_dataset(Bj, data, "pipeline_b_outputs.json")
-    ex = {e["id"]: e for e in data["examples"]}
-    A, B = ({r["id"]: r for r in x["results"]} for x in (Aj, Bj))
+    # Pipeline B answers part of Pipeline A's sample. Everything below compares the two on B's questions only.
+    B = {r["id"]: r for r in Bj["results"]}
+    A = {r["id"]: r for r in Aj["results"] if r["id"] in B}
+    ex = {e["id"]: e for e in data["examples"] if e["id"] in B}
     llm = OllamaClient(cfg.ollama_host, cfg.judge_model or Bj["metadata"]["model"])
     cache = JsonlCache(cfg.path("cache_judge.jsonl"))
     probes = run_probes(cfg, llm, cache)
@@ -2113,7 +2363,7 @@ def run_dev4(cfg: Config) -> Dict[str, Any]:
         row["a_answer_score"] = float(row["a_correct"]) if b["is_unanswerable"] else a_f1
         if not b["is_unanswerable_flag"]:
             context = judge_context(b)
-            fa = cache.get_or_compute(fingerprint("F3", llm.model, CLAIM_SYSTEM, VERIFY_SYSTEM, b["question"], b["answer"], context),
+            fa = cache.get_or_compute(fingerprint("F4", llm.model, CLAIM_SYSTEM, VERIFY_SYSTEM, b["question"], b["answer"], context),
                                       lambda: judge_faithfulness(llm, b["question"], b["answer"], context))
             re_ = cache.get_or_compute(fingerprint("R1", llm.model, RELEVANCE_SYSTEM, b["question"], b["answer"]),
                                        lambda: judge_relevance(cfg, llm, b["question"], b["answer"]))
@@ -2140,7 +2390,7 @@ def run_dev4(cfg: Config) -> Dict[str, Any]:
         wrong = next((B[j]["answer"] for j in sure[n + 1:] + sure[:n] if ex[j]["story_id"] != ex[i]["story_id"]
                       and normalize_answer(B[j]["answer"]) not in normalize_answer(context)), None)
         if wrong:
-            swapped.append(cache.get_or_compute(fingerprint("F3", llm.model, CLAIM_SYSTEM, VERIFY_SYSTEM, B[i]["question"], wrong, context),
+            swapped.append(cache.get_or_compute(fingerprint("F4", llm.model, CLAIM_SYSTEM, VERIFY_SYSTEM, B[i]["question"], wrong, context),
                                                 lambda: judge_faithfulness(llm, B[i]["question"], wrong, context))["faithfulness"])
     swapped = [f for f in swapped if f is not None]
     summary["judge_audit"] = {"n_supported": len(sure), "wrongly_rejected": sum(per[i]["faithfulness"] < 1 for i in sure),
@@ -2222,8 +2472,10 @@ def self_test_dev4() -> None:
     expect(is_circular("Who designed the bridge?", "The bridge was designed by its designer."), "word variants do not hide circularity")
     expect(score_relevance(5, 5, False, 0) == 1 and score_relevance(1, 5, False, 0) == 0 and score_relevance(5, 5, True, 0) == 0,
            "relevance: perfect = 1, off-topic = 0, circular = 0")
-    expect(clean_claims(["Penrose designed it.", "It was designed by Penrose."], "Ada Penrose") == ["Penrose designed it."], "restated claims collapse into one")
-    expect(clean_claims(["The bridge opened.", "It opened on 4 May 1931."], "It opened on 4 May 1931.") == ["It opened on 4 May 1931."],
+    expect(clean_claims(["Ada Penrose designed it.", "It was designed by Ada Penrose."], "Who designed it?", "Ada Penrose") == ["Ada Penrose designed it."],
+           "restated claims collapse into one")
+    expect(clean_claims(["He was given dual nationality."], "Where did he get dual nationality?", "Spain")[0].endswith("is: Spain"), "a claim that lost the answer is replaced")
+    expect(clean_claims(["The bridge opened.", "It opened on 4 May 1931."], "When did it open?", "It opened on 4 May 1931.") == ["It opened on 4 May 1931."],
            "the claim that carries the answer is kept")
     r = mcnemar_exact([1, 1, 1, 1, 1, 0], [0, 0, 0, 0, 0, 0])
     expect(r["only_a_correct"] == 5 and abs(r["p_value"] - 2 / 32) < 1e-12, "exact McNemar p = 2/2^5")
@@ -2231,6 +2483,42 @@ def self_test_dev4() -> None:
 # %% RUN: Faithfulness, Answer Relevance, comparison
 self_test_dev4()
 metrics_b = run_dev4(cfg)
+
+# %% [markdown]
+# # 6. Demo: ask both pipelines your own question (Developers 1 and 3)
+# Change the question or the article number and run the cell again. The second example asks for something the article cannot contain.
+
+# %% [demo] Ask both pipelines your own question
+_DEMO: Dict[str, Any] = {}
+
+
+def list_articles(cfg: Config, n: int = 10) -> None:
+    for i, d in enumerate(ensure_dataset(cfg)["rag_documents"][:n]):
+        print(f"  article {i:>2}: {cell(d['text'], 110)}")
+
+
+def ask(cfg: Config, question: str, article: int = 0) -> Dict[str, Any]:
+    """Both pipelines answer one question about one article, with the threshold and temperature fitted in the main run."""
+    doc = ensure_dataset(cfg)["rag_documents"][article]
+    meta_a = load_json(cfg.path("pipeline_a_outputs.json"), "dev1_extractive_qa.py")["metadata"]
+    meta_b = load_json(cfg.path("pipeline_b_outputs.json"), "dev3_rag_qa_ollama.py")["metadata"]
+    if "qa" not in _DEMO:
+        _DEMO["qa"] = ExtractiveQA(cfg)
+    a = rank_candidates(_DEMO["qa"].score_article(question, doc["text"]), meta_a["tau"], meta_a["temperature"], cfg.top_k)
+    llm = OllamaClient(cfg.ollama_host, meta_b["model"])
+    hits = build_index(cfg, [doc]).search(embed(cfg, [question])[0], cfg.retrieve_k)
+    b = apply_check(generate(cfg, llm, JsonlCache(cfg.path("cache_pipeline_b.jsonl")), question, hits), meta_b["check_tau"])
+    print(f"\nQuestion  : {question}\nArticle   : {article} | {cell(doc['text'], 90)}")
+    print(f"Pipeline A: {a['final_answer']}   (confidence {a['final_confidence']:.3f})")
+    for c in a["candidates"][:3]:
+        print(f"            {c['rank']}. {cell(c['text'], 60)}  ({c['confidence']:.3f})")
+    print(f"Pipeline B: {b['answer']}   (P(not stated) {b['p_not_stated']:.3f}, LLM wrote: {cell(b['raw_response'], 60)})")
+    return {"a": a, "b": b}
+
+# %% RUN: demo
+list_articles(cfg)
+ask(cfg, "What is this story about?", article=0)
+ask(cfg, "What is the population of the planet Mars?", article=0);
 
 # %% [markdown]
 # ### Our conclusions
